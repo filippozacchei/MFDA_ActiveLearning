@@ -117,6 +117,21 @@ class CoarseOutput(np.ndarray[Any, np.dtype[np.float64]]):
         # Preserve variance if present, else None (safe for mypy).
         self.variance = getattr(obj, "variance", None)
 
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Pickle the variance along with the mean.
+
+        `numpy.ndarray` pickling ignores attributes added by subclasses, so without this
+        an output sent to another process would come back without its variance.
+        """
+        reduced: tuple[Any, ...] = tuple(super().__reduce__())
+        return (*reduced[:2], (reduced[2], self.variance))
+
+    def __setstate__(self, state: Any) -> None:
+        """Restore the array and its variance (see `__reduce__`). Files pickled before the
+        variance was included hold numpy's own 5-item state and load with no variance."""
+        array_state, self.variance = state if len(state) == 2 else (state, None)
+        super().__setstate__(array_state)
+
     def require_variance(self) -> FloatArray:
         """Return variance, raising if missing.
 

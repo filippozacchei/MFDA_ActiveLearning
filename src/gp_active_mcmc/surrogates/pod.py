@@ -330,7 +330,8 @@ def pod_energy(
     Y
         Snapshot matrix with shape ``(n_snapshots, n_obs)``.
     r_max
-        Maximum rank to compute. If None, uses `min(n_snapshots, n_obs)`.
+        Maximum rank to compute. If None, uses `min(n_snapshots, n_obs)`. This only
+        shortens the curve: energies are always relative to the energy of all modes.
     randomized
         If True, use randomized SVD. If False, use deterministic SVD.
     n_oversamples, n_iter, random_state
@@ -371,8 +372,52 @@ def pod_energy(
         _U, S_full, _Vt = np.linalg.svd(Yc, full_matrices=False)
         S = np.asarray(S_full[:r], dtype=np.float64)
 
-    total = float(np.sum(S**2))
+    total = float(np.sum(Yc**2))  # energy of all modes, not only the r computed ones
     if total == 0.0:
         return np.zeros_like(S)
     res: FloatArray = np.cumsum(S**2) / total
     return res
+
+
+def select_pod_rank(
+    Y: ArrayLike,
+    *,
+    energy_threshold: float,
+    error_tol: float | None = None,
+    r_max: int | None = None,
+    randomized: bool = False,
+    n_oversamples: int = 10,
+    n_iter: int = 2,
+    random_state: int | None = 0,
+) -> int:
+    """Smallest POD rank that represents the snapshots `Y` accurately enough.
+
+    Parameters
+    ----------
+    Y
+        Snapshot matrix with shape ``(n_snapshots, n_obs)``.
+    energy_threshold
+        Cumulative energy the retained modes must reach. Ignored if `error_tol` is given.
+    error_tol
+        Absolute alternative to `energy_threshold`: the discarded part of a snapshot must
+        have Euclidean norm at most `error_tol`, in root mean square over the snapshots.
+        Equivalently, the discarded squared singular values sum to at most
+        ``n_snapshots * error_tol**2``.
+    r_max
+        Optional upper bound on the rank. The rank never exceeds
+        ``min(n_snapshots - 1, n_obs)``, the most that centred snapshots can support.
+    randomized, n_oversamples, n_iter, random_state
+        SVD parameters, as in [`pod_energy`][gp_active_mcmc.surrogates.pod.pod_energy].
+    """
+    Y_arr = _as_2d_float_array(Y, name="Y")
+    limit = min(Y_arr.shape[0] - 1, Y_arr.shape[1])
+    limit = max(1, limit if r_max is None else min(limit, r_max))
+    if error_tol is not None:
+        total = float(np.sum((Y_arr - Y_arr.mean(axis=0)) ** 2))
+        if total == 0.0:
+            return 1
+        energy_threshold = 1.0 - Y_arr.shape[0] * error_tol**2 / total
+    curve = pod_energy(
+        Y_arr, r_max=limit, randomized=randomized, n_oversamples=n_oversamples, n_iter=n_iter, random_state=random_state
+    )
+    return min(int(np.searchsorted(curve, energy_threshold) + 1), limit)

@@ -8,7 +8,13 @@ from dataclasses import dataclass
 import numpy as np
 from numpy.typing import NDArray
 
-from gp_active_mcmc.surrogates import POD, MultiOutputGP, PODGPSurrogate, pod_energy
+from gp_active_mcmc.surrogates import (
+    POD,
+    MultiOutputGP,
+    PODGPSurrogate,
+    pod_energy,
+    select_pod_rank,
+)
 from gp_active_mcmc.surrogates.gp import KernelName
 from gp_active_mcmc.verification.problem import Problem
 
@@ -36,7 +42,16 @@ class OnlineLearningConfig:
     pod_refit_every: int | None = None  # refit every N accumulated HF points; None disables refitting
     pod_refit_max: int | None = None  # cap on total refit_pod() calls per surrogate lifetime; None = unbounded
     rank_energy_threshold: float = 0.999  # cumulative-energy threshold refit_pod() uses to pick the rank
-    rank_max: int | None = None  # upper bound on the adaptively-derived rank; None uses refit_pod()'s fallback
+    rank_max: int | None = None  # upper bound on the adaptively-derived rank; None = no bound
+    # One accuracy setting for both the POD rank and the end of `adaptive_stm`'s adaptive
+    # phase, roughly the tolerated log-likelihood error of the surrogate. None keeps
+    # `rank_energy_threshold` and a target RMSE of `sigma_obs`. With tau, the target RMSE is
+    # tau * sigma_obs / sqrt(m), and the discarded POD modes may use at most half of it.
+    tau: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.tau is not None and self.tau <= 0:
+            raise ValueError("tau must be positive.")
 
 
 # The "no refitting" default, as a module-level singleton (not a fresh call in every
@@ -45,18 +60,28 @@ class OnlineLearningConfig:
 DEFAULT_ONLINE_LEARNING = OnlineLearningConfig()
 
 
-def _adaptive_pod_rank(Y: FloatArray, *, n_current: int, energy_threshold: float, r_max_cap: int | None) -> int:
-    """Smallest POD rank whose cumulative explained energy over `Y` reaches
-    `energy_threshold` -- the same criterion `PODGPSurrogate.refit_pod`'s adaptive-rank
-    branch uses online, applied here to a plain HF sample. `r_max_cap` (`None` falls
-    back to 20, matching `refit_pod`'s own fallback) and `n_current` (the sample size)
-    both additionally cap the returned rank.
-    """
-    r_max = 20 if r_max_cap is None else r_max_cap
-    r_max = max(1, min(r_max, n_current - 1, Y.shape[1]))
-    energy_curve = pod_energy(Y, r_max=r_max)
-    r = int(np.searchsorted(energy_curve, energy_threshold) + 1)
-    return min(r, r_max)
+def _pod_error_tol(sigma_obs: float, tau: float | None) -> float | None:
+    """`select_pod_rank`'s tolerance for a given `tau`: the discarded modes may use at most
+    half of the RMSE allowed by `_target_rmse`. In Euclidean norm this is
+    ``sqrt(m) * _target_rmse / 2 = tau * sigma_obs / 2``, whatever the number of outputs."""
+    return None if tau is None else 0.5 * tau * sigma_obs
+
+
+def _target_rmse(problem: Problem, tau: float | None) -> float:
+    """LF-HF RMSE below which the surrogate counts as accurate. `sigma_obs` by default.
+    With `tau`, ``tau * sigma_obs / sqrt(m)`` for `m` observations: small errors add up over
+    all observations, so this keeps the log-likelihood error of order `tau`."""
+    return problem.sigma_obs if tau is None else tau * problem.sigma_obs / float(np.sqrt(len(problem.y_obs)))
+
+
+def _adaptive_pod_rank(
+    Y: FloatArray, *, n_current: int, energy_threshold: float, r_max_cap: int | None, error_tol: float | None = None
+) -> int:
+    """POD rank for a plain HF sample, by the same criterion (`select_pod_rank`) that
+    `PODGPSurrogate.refit_pod` uses online. `r_max_cap` (`None`: no cap) and `n_current`
+    (the sample size) additionally bound the returned rank."""
+    r_max = n_current - 1 if r_max_cap is None else min(r_max_cap, n_current - 1)
+    return select_pod_rank(Y, energy_threshold=energy_threshold, error_tol=error_tol, r_max=r_max)
 
 
 def build_initial_surrogate(
@@ -67,6 +92,7 @@ def build_initial_surrogate(
     kernel: KernelName,
     rank_energy_threshold: float = 0.999,
     rank_max: int | None = None,
+    tau: float | None = None,
 ) -> tuple[PODGPSurrogate, FloatArray, FloatArray]:
     """Draws an `n_init`-point offline seed design and fits the shared surrogate every
     surrogate-based method starts learning from, at a POD rank adaptively derived from
@@ -79,7 +105,10 @@ def build_initial_surrogate(
     X = np.asarray([problem.prior.rvs(random_state=rng) for _ in range(n_init)], dtype=float)
     Y = np.asarray([problem.hf_forward(theta) for theta in X], dtype=float)
 
-    pod_rank = _adaptive_pod_rank(Y, n_current=n_init, energy_threshold=rank_energy_threshold, r_max_cap=rank_max)
+    pod_rank = _adaptive_pod_rank(
+        Y, n_current=n_init, energy_threshold=rank_energy_threshold, r_max_cap=rank_max,
+        error_tol=_pod_error_tol(problem.sigma_obs, tau),
+    )
     pod = POD(rank=pod_rank).fit(Y)
     A = pod.transform(Y)
     gp = MultiOutputGP(X_train=X, Y_train=A, kernel=kernel, ard=True, noise_variance=1e-6, n_retrain_max=0)
@@ -106,12 +135,12 @@ def select_pod_rank_and_seed_design(
     *,
     n_init: int = 60,
     energy_threshold: float = 0.999,
-    r_max_cap: int = 20,
+    r_max_cap: int | None = None,
 ) -> PODRankSelection:
     """Picks a POD rank from a single, plain `n_init`-size HF sample -- a one-shot
     model-selection step, not part of any method's active-learning budget. Rank is the
     smallest one whose cumulative explained energy (`gp_active_mcmc.surrogates.pod_energy`)
-    reaches `energy_threshold`, additionally capped by `r_max_cap`. The sample doubles
+    reaches `energy_threshold`, optionally capped by `r_max_cap`. The sample doubles
     as the seed design (`X`/`Y`) passed to every method. Raises `ValueError` if
     `energy_threshold` isn't in ``(0, 1)``."""
     if not 0 < energy_threshold < 1:
@@ -120,7 +149,7 @@ def select_pod_rank_and_seed_design(
     X = np.asarray([problem.prior.rvs(random_state=rng) for _ in range(n_init)], dtype=float)
     Y = np.asarray([problem.hf_forward(theta) for theta in X], dtype=float)
 
-    r_max = max(1, min(r_max_cap, n_init - 1, Y.shape[1]))
+    r_max = max(1, min(n_init - 1, Y.shape[1]) if r_max_cap is None else min(r_max_cap, n_init - 1, Y.shape[1]))
     energy_curve = pod_energy(Y, r_max=r_max)
     pod_rank = int(np.searchsorted(energy_curve, energy_threshold) + 1)
     pod_rank = min(pod_rank, r_max)
@@ -128,7 +157,9 @@ def select_pod_rank_and_seed_design(
     return PODRankSelection(pod_rank=pod_rank, n_init=n_init, X=X, Y=Y, energy_curve=energy_curve)
 
 
-def _surrogate_for_online_learning(surrogate: PODGPSurrogate, config: OnlineLearningConfig) -> PODGPSurrogate:
+def _surrogate_for_online_learning(
+    surrogate: PODGPSurrogate, config: OnlineLearningConfig, *, sigma_obs: float
+) -> PODGPSurrogate:
     """Deep-copies `surrogate` for a replicate that will call `.update()` during MCMC,
     applying `config`'s refit/rank settings to the copy's matching fields."""
     lf = copy.deepcopy(surrogate)
@@ -136,6 +167,7 @@ def _surrogate_for_online_learning(surrogate: PODGPSurrogate, config: OnlineLear
     lf.pod_refit_max = config.pod_refit_max
     lf.rank_energy_threshold = config.rank_energy_threshold
     lf.rank_max = config.rank_max
+    lf.pod_error_tol = _pod_error_tol(sigma_obs, config.tau)
     return lf
 
 
@@ -155,6 +187,7 @@ def active_learning_offline_design(
     rank_max: int | None = None,
     pod_refit_every: int | None = None,
     pod_refit_max: int | None = None,
+    tau: float | None = None,
 ) -> PODGPSurrogate:
     """Greedy max-predictive-variance acquisition, purely offline (no MCMC path).
 
@@ -170,8 +203,10 @@ def active_learning_offline_design(
     """
     val_grid = np.asarray(problem.prior.rvs(size=n_validation, random_state=rng), dtype=float)
 
+    error_tol = _pod_error_tol(problem.sigma_obs, tau)
     pod_rank = _adaptive_pod_rank(
         seed_Y, n_current=seed_X.shape[0], energy_threshold=rank_energy_threshold, r_max_cap=rank_max,
+        error_tol=error_tol,
     )
     pod = POD(rank=pod_rank).fit(seed_Y)
     A = pod.transform(seed_Y)
@@ -180,7 +215,7 @@ def active_learning_offline_design(
         pod=pod, gp=gp, X_history=seed_X.copy(), Y_history=seed_Y.copy(),
         pod_refit_every=batch_size if pod_refit_every is None else pod_refit_every,
         pod_refit_max=pod_refit_max,
-        rank_energy_threshold=rank_energy_threshold, rank_max=rank_max,
+        rank_energy_threshold=rank_energy_threshold, rank_max=rank_max, pod_error_tol=error_tol,
     )
 
     n_current = seed_X.shape[0]

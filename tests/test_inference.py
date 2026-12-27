@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import pickle
 
 import numpy as np
 import pytest
@@ -364,3 +365,25 @@ def test_adaptive_hook_updates_state_on_coarse_and_fine() -> None:
     assert len(state.hf_errors) == 1
     assert model.log.used_hf == [True]
     assert len(lf.update_calls) == 1
+
+
+@pytest.mark.parametrize("protocol", range(2, pickle.HIGHEST_PROTOCOL + 1))
+def test_coarse_output_keeps_variance_when_pickled(protocol: int) -> None:
+    out = CoarseOutput(np.array([1.0, 2.0, 3.0]), np.array([0.01, 0.02, 0.03]))
+    back = pickle.loads(pickle.dumps(out, protocol=protocol))
+
+    assert isinstance(back, CoarseOutput)
+    np.testing.assert_array_equal(np.asarray(back), np.asarray(out))
+    np.testing.assert_array_equal(back.require_variance(), out.require_variance())
+
+    like = ActiveGPLogLike(data=np.array([1.1, 2.1, 2.9]), covariance=0.01 * np.eye(3))
+    assert like.loglike(back) == like.loglike(out)
+
+
+def test_coarse_output_loads_state_pickled_without_variance() -> None:
+    out = CoarseOutput(np.array([1.0, 2.0]), np.array([0.1, 0.2]))
+    old_state = np.ndarray.__reduce__(out)[2]
+    back = np.ndarray.__new__(CoarseOutput, (0,))
+    back.__setstate__(old_state)
+    np.testing.assert_array_equal(np.asarray(back), [1.0, 2.0])
+    assert back.variance is None

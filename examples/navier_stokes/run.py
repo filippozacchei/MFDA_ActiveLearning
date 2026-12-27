@@ -293,6 +293,7 @@ def run_one_seed(
     seed_surrogate, seed_X, seed_Y = build_initial_surrogate(
         problem, set_seed(1_000 + problem_seed), n_init=n_init, kernel=KERNEL,
         rank_energy_threshold=online_learning.rank_energy_threshold, rank_max=online_learning.rank_max,
+        tau=online_learning.tau,
     )
     seed_base = problem_seed * SEED_STRIDE
 
@@ -316,6 +317,7 @@ def run_one_seed(
             "adaptive_stm_adapt_coarse_evals": adaptive_stm_adapt_coarse_evals,
             "rank_energy_threshold": online_learning.rank_energy_threshold,
             "rank_max": online_learning.rank_max,
+            "tau": online_learning.tau,
             "pod_refit_every": online_learning.pod_refit_every,
             "pod_refit_max": online_learning.pod_refit_max,
             "max_subchain": max_subchain,
@@ -374,6 +376,7 @@ def run_one_seed(
         "adaptive_stm_adapt_coarse_evals": adaptive_stm_adapt_coarse_evals,
         "rank_energy_threshold": online_learning.rank_energy_threshold,
         "rank_max": online_learning.rank_max,
+        "tau": online_learning.tau,
         "pod_refit_every": online_learning.pod_refit_every,
         "pod_refit_max": online_learning.pod_refit_max,
         "max_subchain": max_subchain,
@@ -422,7 +425,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     design.add_argument(
         "--rank-max", type=int, default=None,
-        help="Upper bound on the adaptively-derived rank, wherever it's derived. 20 by default.",
+        help="Upper bound on the adaptively-derived rank, wherever it's derived. No bound by default.",
+    )
+    design.add_argument(
+        "--tau", type=float, default=None,
+        help="Tolerated log-likelihood error of the surrogate (e.g. 0.5). Sets both the POD rank and the RMSE "
+        "that ends the adaptive phase, tau * sigma_obs / sqrt(n_obs). Replaces --rank-energy-threshold and the "
+        "default target of sigma_obs.",
     )
 
     problem = parser.add_argument_group("problem / methods")
@@ -501,7 +510,7 @@ def main() -> None:
     )
     online_learning = OnlineLearningConfig(
         pod_refit_every=args.pod_refit_every, pod_refit_max=args.pod_refit_max,
-        rank_energy_threshold=args.rank_energy_threshold, rank_max=args.rank_max,
+        rank_energy_threshold=args.rank_energy_threshold, rank_max=args.rank_max, tau=args.tau,
     )
 
     mode = "a" if args.start_seed > 0 and jsonl_path.exists() else "w"

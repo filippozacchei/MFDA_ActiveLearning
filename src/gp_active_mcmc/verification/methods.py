@@ -40,6 +40,7 @@ from gp_active_mcmc.verification.design import (
     DEFAULT_ONLINE_LEARNING,
     OnlineLearningConfig,
     _surrogate_for_online_learning,
+    _target_rmse,
     active_learning_offline_design,
 )
 from gp_active_mcmc.verification.problem import Problem
@@ -157,6 +158,7 @@ def run_pretrained(
     theta0: FloatArray | None = None,
     rank_energy_threshold: float = 0.999,
     rank_max: int | None = None,
+    tau: float | None = None,
 ) -> tuple[MCMCChain, int, PODGPSurrogate]:
     """Trains a surrogate purely offline (`active_learning_offline_design`, POD rank
     adaptively re-derived at every refit -- no fixed-rank option), freezes it, then
@@ -165,7 +167,7 @@ def run_pretrained(
     rng = set_seed(seed)
     surrogate = active_learning_offline_design(
         problem, seed_X, seed_Y, gamma_threshold=gamma_threshold, kernel=kernel, rng=rng,
-        rank_energy_threshold=rank_energy_threshold, rank_max=rank_max,
+        rank_energy_threshold=rank_energy_threshold, rank_max=rank_max, tau=tau,
     )
     n_hf_spent = surrogate.gp.n_train
 
@@ -213,7 +215,7 @@ def run_adaptive_stm(
     state = AdaptiveSubchainState(subchain_length=10)
     control = AdaptiveSubchainControl(
         update_every=5,
-        target_error=problem.sigma_obs,
+        target_error=_target_rmse(problem, online_learning.tau),
         min_subchain=1,
         max_subchain=max_subchain,
         grow_factor=2.0,
@@ -223,7 +225,7 @@ def run_adaptive_stm(
     hook = AdaptiveSubchain(state=state, control=control)
 
     model = ActiveMCMCModel(
-        lf_model=_surrogate_for_online_learning(surrogate, online_learning),
+        lf_model=_surrogate_for_online_learning(surrogate, online_learning, sigma_obs=problem.sigma_obs),
         hf_model=problem.hf_forward,
         gamma_threshold=gamma_threshold,
         adaptive=hook,
@@ -283,6 +285,7 @@ def run_training_cost_comparison(
         problem, seed_X=seed_X, seed_Y=seed_Y, gamma_threshold=gamma_threshold, kernel=kernel,
         seed=seed_base + _SEED_OFFSETS["training_cost_offline"],
         rank_energy_threshold=online_learning.rank_energy_threshold, rank_max=online_learning.rank_max,
+        tau=online_learning.tau,
         pod_refit_every=online_learning.pod_refit_every, pod_refit_max=online_learning.pod_refit_max,
     )
     offline_wall_time = time.time() - t0
@@ -345,6 +348,7 @@ def _train_pretrained_surrogate(
     rank_max: int | None = None,
     pod_refit_every: int | None = None,
     pod_refit_max: int | None = None,
+    tau: float | None = None,
 ) -> tuple[PODGPSurrogate, int]:
     """Trains `pretrained`'s offline design once -- a fixed upfront cost shared by
     every replicate, not part of the monitored round loop. `pod_refit_every`/
@@ -356,7 +360,7 @@ def _train_pretrained_surrogate(
     rng = set_seed(seed)
     surrogate = active_learning_offline_design(
         problem, seed_X, seed_Y, gamma_threshold=gamma_threshold, kernel=kernel, rng=rng,
-        rank_energy_threshold=rank_energy_threshold, rank_max=rank_max,
+        rank_energy_threshold=rank_energy_threshold, rank_max=rank_max, tau=tau,
         pod_refit_every=pod_refit_every, pod_refit_max=pod_refit_max,
     )
     n_hf_spent = surrogate.gp.n_train
@@ -423,7 +427,7 @@ def _init_adaptive_surrogate_mcmc_state(
     online_learning: OnlineLearningConfig = DEFAULT_ONLINE_LEARNING,
 ) -> _ChunkState:
     model = ActiveMCMCModel(
-        lf_model=_surrogate_for_online_learning(surrogate, online_learning),
+        lf_model=_surrogate_for_online_learning(surrogate, online_learning, sigma_obs=problem.sigma_obs),
         hf_model=problem.hf_forward,
         gamma_threshold=gamma_threshold,
     )
@@ -451,7 +455,7 @@ def _init_adaptive_stm_production_state(
     state_hook = AdaptiveSubchainState(subchain_length=10)
     control = AdaptiveSubchainControl(
         update_every=5,
-        target_error=problem.sigma_obs,
+        target_error=_target_rmse(problem, online_learning.tau),
         min_subchain=1,
         max_subchain=max_subchain,
         grow_factor=2.0,
@@ -461,7 +465,7 @@ def _init_adaptive_stm_production_state(
     hook = AdaptiveSubchain(state=state_hook, control=control)
 
     model = ActiveMCMCModel(
-        lf_model=_surrogate_for_online_learning(surrogate, online_learning),
+        lf_model=_surrogate_for_online_learning(surrogate, online_learning, sigma_obs=problem.sigma_obs),
         hf_model=problem.hf_forward,
         gamma_threshold=gamma_threshold,
         adaptive=hook,

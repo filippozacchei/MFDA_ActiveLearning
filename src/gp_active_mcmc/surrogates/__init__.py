@@ -1,5 +1,5 @@
 from .gp import MultiOutputGP, SingleOutputGP
-from .pod import POD, pod_energy
+from .pod import POD, pod_energy, select_pod_rank
 from .podgp import PODGPSurrogate
 
 __all__ = [
@@ -8,4 +8,5 @@ __all__ = [
     "PODGPSurrogate",
     "SingleOutputGP",
     "pod_energy",
+    "select_pod_rank",
 ]

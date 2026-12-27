@@ -103,7 +103,7 @@ def test_surrogate_for_online_learning_deepcopies_and_sets_fields() -> None:
     config = OnlineLearningConfig(
         pod_refit_every=5, pod_refit_max=3, rank_energy_threshold=0.99, rank_max=4,
     )
-    lf = _surrogate_for_online_learning(surrogate, config)
+    lf = _surrogate_for_online_learning(surrogate, config, sigma_obs=0.1)
     assert lf is not surrogate
     assert lf.pod_refit_every == 5
     assert lf.pod_refit_max == 3

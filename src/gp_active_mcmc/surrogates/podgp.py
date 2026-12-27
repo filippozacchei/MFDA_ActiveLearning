@@ -7,7 +7,7 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from .gp import MultiOutputGP
-from .pod import POD, pod_energy
+from .pod import POD, select_pod_rank
 
 FloatArray = NDArray[np.float64]
 
@@ -96,7 +96,7 @@ class PODGPSurrogate:
         to reason about.
     adaptive_rank
         If `True` (the default), each `refit_pod` call also re-derives the POD rank
-        itself (via `pod_energy` on the *full* accumulated `Y_history`, same criterion
+        itself (via `select_pod_rank` on the *full* accumulated `Y_history`, same criterion
         as `select_pod_rank_and_seed_design`'s one-shot offline choice) instead of
         reusing whatever rank the surrogate started with. Why this matters: the
         initial rank is only ever as good as the small offline sample it was picked
@@ -114,8 +114,10 @@ class PODGPSurrogate:
         matching `select_pod_rank_and_seed_design`'s own default).
     rank_max
         Upper bound on how large `adaptive_rank` may grow the rank (default `None`,
-        meaning `min(20, n_history - 1, n_obs)` -- mirrors
-        `select_pod_rank_and_seed_design`'s own `r_max_cap=20` default).
+        meaning no bound beyond `min(n_history - 1, n_obs)`).
+    pod_error_tol
+        If given, `adaptive_rank` uses this absolute tolerance on the discarded modes
+        instead of `rank_energy_threshold` (see `select_pod_rank`'s `error_tol`).
 
     Notes
     -----
@@ -145,6 +147,7 @@ class PODGPSurrogate:
     adaptive_rank: bool = True
     rank_energy_threshold: float = 0.999
     rank_max: int | None = None
+    pod_error_tol: float | None = None
     _since_pod_refit: int = field(default=0, repr=False)
     _pod_refit_count: int = field(default=0, repr=False)
 
@@ -339,16 +342,11 @@ class PODGPSurrogate:
         if rank is not None:
             r = int(rank)
         elif self.adaptive_rank:
-            r_max = self.rank_max
-            if r_max is None:
-                r_max = 20
-            r_max = max(1, min(r_max, self.X_history.shape[0] - 1, self.Y_history.shape[1]))
-            energy_curve = pod_energy(
-                self.Y_history, r_max=r_max, randomized=self.pod.randomized,
-                n_oversamples=self.pod.n_oversamples, n_iter=self.pod.n_iter, random_state=self.pod.random_state,
+            r = select_pod_rank(
+                self.Y_history, energy_threshold=self.rank_energy_threshold, error_tol=self.pod_error_tol,
+                r_max=self.rank_max, randomized=self.pod.randomized, n_oversamples=self.pod.n_oversamples,
+                n_iter=self.pod.n_iter, random_state=self.pod.random_state,
             )
-            r = int(np.searchsorted(energy_curve, self.rank_energy_threshold) + 1)
-            r = min(r, r_max)
         else:
             r = int(self.pod.rank)
         new_pod = POD(
@@ -400,4 +398,5 @@ class PODGPSurrogate:
             adaptive_rank=self.adaptive_rank,
             rank_energy_threshold=self.rank_energy_threshold,
             rank_max=self.rank_max,
+            pod_error_tol=self.pod_error_tol,
         )

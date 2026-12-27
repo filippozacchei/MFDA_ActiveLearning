@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from gp_active_mcmc.surrogates.gp import MultiOutputGP
-from gp_active_mcmc.surrogates.pod import POD, pod_energy
+from gp_active_mcmc.surrogates.pod import POD, pod_energy, select_pod_rank
 from gp_active_mcmc.surrogates.podgp import PODGPSurrogate
 
 
@@ -223,3 +223,40 @@ def test_podgp_adaptive_rank_defaults_true() -> None:
     pod = POD(rank=5, randomized=False).fit(Y)
     gp = MultiOutputGP(X, pod.transform(Y), kernel="matern52", ard=True, update_every=0, n_retrain_max=0)
     assert PODGPSurrogate(pod=pod, gp=gp).adaptive_rank is True
+
+
+def test_pod_energy_is_relative_to_all_modes_when_truncated() -> None:
+    Y = np.random.default_rng(0).normal(size=(40, 60))  # no low-rank structure
+    full = pod_energy(Y, randomized=False)
+    np.testing.assert_allclose(pod_energy(Y, r_max=5, randomized=False), full[:5])
+    assert full[4] < 0.5
+
+    Z = _make_snapshots()
+    np.testing.assert_allclose(pod_energy(Z, r_max=2, randomized=True), pod_energy(Z)[:2], rtol=1e-6)
+
+
+def test_select_pod_rank_is_not_capped_at_20() -> None:
+    Y = np.random.default_rng(0).normal(size=(60, 80))
+    rank = select_pod_rank(Y, energy_threshold=0.95)
+    assert rank > 20
+    energy = pod_energy(Y, randomized=False)
+    assert energy[rank - 1] >= 0.95 > energy[rank - 2]
+    assert select_pod_rank(Y, energy_threshold=0.95, r_max=20) == 20
+
+
+@pytest.mark.parametrize("tol", [0.05, 0.5, 3.0])
+def test_select_pod_rank_error_tol_bounds_the_discarded_part(tol: float) -> None:
+    Y = _make_snapshots()
+
+    def discarded_rms(rank: int) -> float:
+        pod = POD(rank=rank).fit(Y)
+        residual = Y - pod.inverse_transform(pod.transform(Y))
+        return float(np.sqrt(np.mean(np.sum(residual**2, axis=1))))
+
+    rank = select_pod_rank(Y, energy_threshold=0.5, error_tol=tol)
+    assert discarded_rms(rank) <= tol * (1 + 1e-9)
+    assert rank == 1 or discarded_rms(rank - 1) > tol
+
+
+def test_select_pod_rank_handles_constant_snapshots() -> None:
+    assert select_pod_rank(np.ones((5, 7)), energy_threshold=0.99, error_tol=0.1) == 1

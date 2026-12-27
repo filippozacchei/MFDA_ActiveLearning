@@ -8,9 +8,12 @@ import numpy as np
 import pytest
 from scipy.stats import multivariate_normal
 
-from gp_active_mcmc.verification.design import build_initial_surrogate
+from gp_active_mcmc.inference import AdaptiveSubchainControl
+from gp_active_mcmc.verification import methods
+from gp_active_mcmc.verification.design import OnlineLearningConfig, build_initial_surrogate
 from gp_active_mcmc.verification.methods import (
     _SEED_OFFSETS,
+    _init_adaptive_stm_production_state,
     run_adaptive_stm,
     run_hf_only,
     run_pretrained,
@@ -134,3 +137,32 @@ def test_seed_offsets_are_pairwise_disjoint() -> None:
         assert upper - lower >= plausible_max_n_chains, (
             f"seed offsets {lower} and {upper} are closer than {plausible_max_n_chains} apart"
         )
+
+
+@_IGNORE_SUBSAMPLING_RATE_DEPRECATION
+def test_tau_sets_both_pod_tolerance_and_target_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    targets: list[float] = []
+
+    def recording_control(**kwargs: Any) -> AdaptiveSubchainControl:
+        targets.append(kwargs["target_error"])
+        return AdaptiveSubchainControl(**kwargs)
+
+    monkeypatch.setattr(methods, "AdaptiveSubchainControl", recording_control)
+    problem = _make_problem()
+    surrogate, _X, _Y = build_initial_surrogate(problem, np.random.default_rng(0), n_init=8, kernel="rbf", tau=0.5)
+
+    def adapted(tau: float | None) -> tuple[float, float | None]:
+        state, _meta, _chain = _init_adaptive_stm_production_state(
+            problem, surrogate=surrogate, gamma_threshold=0.005, max_adapt_coarse_evals=20, seed=0,
+            online_learning=OnlineLearningConfig(tau=tau),
+        )
+        assert state.model is not None
+        return targets[-1], state.model.lf_model.pod_error_tol
+
+    assert adapted(None) == (problem.sigma_obs, None)
+    target, pod_tol = adapted(0.5)
+    assert target == pytest.approx(0.5 * problem.sigma_obs / np.sqrt(len(_T)))
+    assert pod_tol == pytest.approx(0.5 * np.sqrt(len(_T)) * target)  # half of the allowed RMSE, as a norm
+
+    with pytest.raises(ValueError, match="tau"):
+        OnlineLearningConfig(tau=0.0)
