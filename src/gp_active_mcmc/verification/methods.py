@@ -11,10 +11,11 @@ import contextlib
 import copy
 import functools
 import os
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 import numpy as np
 import tinyDA as tda
@@ -63,6 +64,45 @@ def _suppress_tinyda_output() -> Any:
         yield
 
 
+def _rng_state(seed: int) -> Any:
+    """State of numpy's global generator right after ``np.random.seed(seed)``."""
+    return np.random.RandomState(seed).get_state()
+
+
+@contextlib.contextmanager
+def _global_rng(state: Any) -> Iterator[None]:
+    """Runs a block with numpy's global generator, the one tinyDA draws from, set to
+    `state`, then puts the caller's state back.
+
+    Does nothing outside the main thread: threads share that generator, so setting it
+    there could make chains reuse each other's random numbers. Runs with joblib's
+    "threading" backend are therefore valid but not reproducible.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    outer = np.random.get_state()
+    np.random.set_state(state)
+    try:
+        yield
+    finally:
+        np.random.set_state(outer)
+
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def _seeded(func: _F) -> _F:
+    """Makes `func`'s keyword argument `seed` also control tinyDA's random numbers."""
+
+    @functools.wraps(func)
+    def wrapper(*args: Any, seed: int, **kwargs: Any) -> Any:
+        with _global_rng(_rng_state(seed)):
+            return func(*args, seed=seed, **kwargs)
+
+    return cast(_F, wrapper)
+
+
 def _posterior(problem: Problem, forward: Callable[[FloatArray], FloatArray], *, surrogate: bool) -> tda.Posterior:
     """Gaussian-likelihood ``tda.Posterior`` (cov ``sigma_obs**2 * I``) wrapping
     `forward`. `surrogate=True` uses `ActiveGPLogLike`, which accounts for the GP's own
@@ -74,7 +114,10 @@ def _posterior(problem: Problem, forward: Callable[[FloatArray], FloatArray], *,
         if surrogate
         else tda.AdaptiveGaussianLogLike(data=problem.y_obs, covariance=cov)
     )
-    return tda.Posterior(problem.prior, loglike, forward)
+    # tinyDA draws once from the prior to check its dimension. A scipy prior shares numpy's
+    # global generator until it is copied or pickled, so without this copy that draw would
+    # shift the chain's random numbers in the main process but not in a worker.
+    return tda.Posterior(copy.deepcopy(problem.prior), loglike, forward)
 
 
 def _da_posteriors(problem: Problem, model: ActiveMCMCModel) -> list[tda.Posterior]:
@@ -100,6 +143,9 @@ class _ChunkState:
     model: Any | None = None  # ActiveMCMCModel, or None for pure HF-only
     subsampling_rate: int = 1  # DA block size; 1 for single-posterior methods
     chain_key: str = "chain_0"  # tinyDA chain key to extract per chunk
+    # This replicate's own random stream, carried from chunk to chunk so that results do
+    # not depend on n_jobs or on what else ran before. None: use the global generator as is.
+    rng_state: Any = None
 
 
 # Per-method seed offsets within one seed_base block -- single source of truth for
@@ -118,6 +164,7 @@ _SEED_OFFSETS: dict[str, int] = {
 # --- Method 1: HF-only Metropolis-Hastings (reference) ---------------------
 
 
+@_seeded
 def run_hf_only(problem: Problem, *, iterations: int, seed: int, theta0: FloatArray | None = None) -> MCMCChain:
     """Runs a single HF-only MH chain (`used_hf` all `True`) -- the ground-truth
     reference every other method is compared against. `theta0` defaults to a
@@ -146,6 +193,7 @@ def run_hf_only(problem: Problem, *, iterations: int, seed: int, theta0: FloatAr
 # --- Method 2: pretrained surrogate (offline active-learning design) + frozen MH ---
 
 
+@_seeded
 def run_pretrained(
     problem: Problem,
     *,
@@ -193,6 +241,7 @@ def run_pretrained(
 # --- Method 3: adaptive delayed-acceptance MCMC with freeze-to-production ---
 
 
+@_seeded
 def run_adaptive_stm(
     problem: Problem,
     *,
@@ -333,9 +382,10 @@ def _init_hf_only_state(problem: Problem, *, seed: int, theta0: FloatArray | Non
     rng = set_seed(seed)
     if theta0 is None:
         theta0 = np.asarray(problem.prior.rvs(random_state=rng), dtype=float)
-    return _ChunkState(posterior=posterior, proposal=proposal, theta_current=theta0, model=None)
+    return _ChunkState(posterior=posterior, proposal=proposal, theta_current=theta0, model=None, rng_state=_rng_state(seed))
 
 
+@_seeded
 def _train_pretrained_surrogate(
     problem: Problem,
     *,
@@ -436,9 +486,12 @@ def _init_adaptive_surrogate_mcmc_state(
     rng = set_seed(seed)
     if theta0 is None:
         theta0 = np.asarray(problem.prior.rvs(random_state=rng), dtype=float)
-    return _ChunkState(posterior=posterior, proposal=proposal, theta_current=theta0, model=model)
+    return _ChunkState(
+        posterior=posterior, proposal=proposal, theta_current=theta0, model=model, rng_state=_rng_state(seed)
+    )
 
 
+@_seeded
 def _init_adaptive_stm_production_state(
     problem: Problem,
     *,
@@ -490,6 +543,8 @@ def _init_adaptive_stm_production_state(
         "n_adapt_samples": int(adapt_result.chain.n_steps),
         "adapt_coarse_evals_used": int(adapt_result.metadata["coarse_evals_used"]),
         "converged_adaptive": bool(hook.has_converged()),
+        "n_hf": int(np.sum(np.asarray(adapt_result.chain.extras.used_hf))),
+        "subsampling_rate": int(hook.state.subchain_length),
     }
 
     frozen_model = model.freeze()
@@ -503,12 +558,13 @@ def _init_adaptive_stm_production_state(
         model=frozen_model,
         subsampling_rate=frozen_rate,
         chain_key="chain_fine_0",
+        rng_state=np.random.get_state(),
     )
     return state, adapt_meta, adapt_result.chain
 
 
 def _init_adaptive_stm_production_state_from_frozen(
-    problem: Problem, *, frozen_model: ActiveMCMCModel, frozen_rate: int, theta0: FloatArray
+    problem: Problem, *, frozen_model: ActiveMCMCModel, frozen_rate: int, theta0: FloatArray, seed: int
 ) -> _ChunkState:
     """Chunk-ready production state for `adaptive_stm`, from a frozen model/rate
     shared across replicates (deep-copied so each replicate's `model.log` is
@@ -522,4 +578,5 @@ def _init_adaptive_stm_production_state_from_frozen(
         model=model_copy,
         subsampling_rate=frozen_rate,
         chain_key="chain_fine_0",
+        rng_state=_rng_state(seed),
     )

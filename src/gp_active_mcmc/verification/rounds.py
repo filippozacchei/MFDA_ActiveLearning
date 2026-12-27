@@ -13,7 +13,7 @@ from numpy.typing import NDArray
 
 from gp_active_mcmc.inference import MCMCChain, sample_active_chain
 from gp_active_mcmc.utils.mcmc import extract_samples
-from gp_active_mcmc.verification.methods import _ChunkState, _suppress_tinyda_output
+from gp_active_mcmc.verification.methods import _ChunkState, _global_rng, _suppress_tinyda_output
 from gp_active_mcmc.verification.metrics import find_burn_in_via_rhat
 
 __all__ = ["ConvergenceConfig", "run_until_rhat_converged"]
@@ -48,7 +48,8 @@ def _run_chunk(state: _ChunkState, chunk_size: int) -> tuple[_ChunkState, MCMCCh
     iterations = max(1, chunk_size // state.subsampling_rate)
     coarse_evals_spent = iterations * state.subsampling_rate
 
-    with _suppress_tinyda_output():
+    rng_state = np.random.get_state() if state.rng_state is None else state.rng_state
+    with _suppress_tinyda_output(), _global_rng(rng_state):
         if state.model is None:
             chain_obj = tda.sample(
                 posteriors=state.posterior,
@@ -74,7 +75,10 @@ def _run_chunk(state: _ChunkState, chunk_size: int) -> tuple[_ChunkState, MCMCCh
                 chain_key=state.chain_key,
             )
             chain = result.chain
+        rng_state = np.random.get_state()
 
+    if state.rng_state is not None:
+        state = replace(state, rng_state=rng_state)
     return replace(state, theta_current=chain.samples[-1]), chain, coarse_evals_spent
 
 

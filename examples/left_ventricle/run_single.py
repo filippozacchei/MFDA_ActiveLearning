@@ -17,13 +17,18 @@ import time
 import joblib
 import numpy as np
 import tinyDA as tda
-from lv_methods import PARAM_NAMES, PRIOR_STD, RESULTS_DIR, HFForward, build_problem
+from lv_methods import (
+    PARAM_NAMES,
+    PRIOR_STD,
+    RESULTS_DIR,
+    DiagonalGPLogLike,
+    HFForward,
+    build_problem,
+)
 
-from gp_active_mcmc.inference import ActiveGPLogLike
 from gp_active_mcmc.surrogates import PODGPSurrogate
 from gp_active_mcmc.surrogates.gp import MultiOutputGP
 from gp_active_mcmc.surrogates.pod import POD
-from gp_active_mcmc.verification import methods
 from gp_active_mcmc.verification.design import (
     OnlineLearningConfig,
     _adaptive_pod_rank,
@@ -48,16 +53,6 @@ parser.add_argument("--tau", type=float, default=None,
                     "proposal keeps adapting in production (no pooling, tuning or freezing of the proposal).")
 parser.add_argument("--tag", default="", help="Suffix for the production outputs.")
 args = parser.parse_args()
-
-
-class DiagonalGPLogLike(ActiveGPLogLike):
-    """Same value as `ActiveGPLogLike` for a diagonal covariance, without the dense
-    (n_obs x n_obs) inverse and determinant it computes at every coarse step."""
-
-    def loglike(self, y_pred):
-        mean = np.asarray(y_pred, dtype=float)
-        var = np.diag(self.cov) + np.asarray(getattr(y_pred, "variance", 0.0))
-        return float(-0.5 * np.sum((self.data - mean) ** 2 / var + np.log(var)))
 
 
 class LoggedHF(HFForward):
@@ -158,7 +153,6 @@ def tune_proposal(state, problem, seed, n_walkers=32, n_steps=1500, n_stages=4):
 
 def adapt(problem, surrogate, theta0, seed):
     t = time.time()
-    methods.ActiveGPLogLike = DiagonalGPLogLike  # same values, much cheaper with 576 outputs
     state, meta, chain = _init_adaptive_stm_production_state(
         problem, surrogate=surrogate, gamma_threshold=0.1 * problem.sigma_obs, max_adapt_coarse_evals=args.max_adapt,
         seed=seed, theta0=theta0, max_subchain=50,

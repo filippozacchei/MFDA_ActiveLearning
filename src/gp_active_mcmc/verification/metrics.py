@@ -299,9 +299,9 @@ def summarize(
 def multichain_diagnostics(
     chains: list[MCMCChain], *, burn_in: int, param_names: tuple[str, ...]
 ) -> dict[str, Any]:
-    """Gelman-Rubin R-hat and bulk-ESS across independent chains, which should share
-    the same starting `theta0` so R-hat measures within-vs-between-chain mixing rather
-    than sensitivity to the initial point. Chains of different length are truncated to
+    """Gelman-Rubin R-hat and bulk-ESS across independent chains, which should start
+    from different points: chains that start together can agree before they have explored
+    the posterior, which makes R-hat look good too early. Chains of different length are truncated to
     the shortest, since arviz requires equal draw counts. Raises `ValueError` if fewer
     than 2 post-burn-in draws are available per chain."""
     import arviz as az
@@ -402,6 +402,7 @@ def pooled_summarize(
     reference_cov: FloatArray | None = None,
     n_offline_hf: int | list[int] = 0,
     n_coarse_eval_units: int | list[int] | None = None,
+    n_adapt_hf: list[int] | None = None,
 ) -> dict[str, Any]:
     """Like `summarize`, but pools post-burn-in samples across `chains` into one
     richer posterior estimate at a single shared `burn_in` (typically from
@@ -409,6 +410,8 @@ def pooled_summarize(
     int for a one-time ensemble-wide cost (e.g. a shared seed design `deepcopy`'d into
     every replicate -- added once, not per chain) or a per-chain list for independently
     paid costs; raises `ValueError` if a list doesn't have one entry per chain.
+    `n_adapt_hf`: HF solves each chain spent in an adaptive phase that is not part of
+    `chains` (`adaptive_stm`), included in `n_hf_calls`.
     `reference_mean`+`reference_cov`, if both given, add `wasserstein2_to_reference`
     and `kl_to_reference` (typically vs. the R-hat-validated HF-only posterior).
     """
@@ -433,11 +436,15 @@ def pooled_summarize(
     if len(steps_list) != len(chains):
         raise ValueError("n_coarse_eval_units list must have one entry per chain.")
 
+    n_adapt_hf_list = [0] * len(chains) if n_adapt_hf is None else list(n_adapt_hf)
+    if len(n_adapt_hf_list) != len(chains):
+        raise ValueError("n_adapt_hf list must have one entry per chain.")
+
     posts = [c.burn_in(burn_in).samples for c in chains]
     pooled = np.concatenate(posts, axis=0)
 
     n_hf_online = sum(int(np.sum(c.extras.used_hf)) if c.extras.used_hf is not None else 0 for c in chains)
-    n_hf_total = n_offline_hf_total + n_hf_online
+    n_hf_total = n_offline_hf_total + sum(n_adapt_hf_list) + n_hf_online
     total_budget = n_offline_hf_total + sum(steps_list)
 
     posterior_mean = pooled.mean(axis=0)
@@ -451,6 +458,7 @@ def pooled_summarize(
         "rmse_to_truth": float(np.mean(np.sqrt(np.sum((pooled - problem.theta_true[None, :]) ** 2, axis=1)))),
         "n_offline_hf": n_offline_hf_list,
         "n_offline_hf_total": n_offline_hf_total,
+        "n_adapt_hf": n_adapt_hf_list,
         "n_hf_calls_online": n_hf_online,
         "n_hf_calls": n_hf_total,
         "hf_call_fraction": (n_hf_total / total_budget) if total_budget > 0 else float("nan"),

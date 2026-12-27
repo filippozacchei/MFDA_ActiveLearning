@@ -100,7 +100,9 @@ def _jsonl_path(tag: str) -> Path:
 
 
 def _hf_only_cache_path(problem_seed: int, tag: str) -> Path:
-    return RESULTS_DIR / "hf_only_cache" / (tag or "default") / f"seed_{problem_seed}.joblib"
+    # "own_starts": each chain has its own starting point. Older caches (seed_<n>.joblib)
+    # started all chains at one point and are left alone, neither reused nor overwritten.
+    return RESULTS_DIR / "hf_only_cache" / (tag or "default") / f"seed_{problem_seed}_own_starts.joblib"
 
 
 def _hf_only_cache_key(*, n_chains: int, sigma_obs: float, convergence: ConvergenceConfig) -> Any:

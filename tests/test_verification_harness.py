@@ -8,9 +8,7 @@ import pytest
 from scipy.stats import multivariate_normal
 
 from gp_active_mcmc.verification.design import build_initial_surrogate
-from gp_active_mcmc.verification.harness import (
-    run_convergence_driven_comparison,
-)
+from gp_active_mcmc.verification.harness import _chain_starts, run_convergence_driven_comparison
 from gp_active_mcmc.verification.methods import _init_hf_only_state
 from gp_active_mcmc.verification.rounds import ConvergenceConfig, run_until_rhat_converged
 
@@ -130,3 +128,58 @@ def test_run_convergence_driven_comparison_adaptive_stm_dict_keys() -> None:
     assert "adaptive_stm_adapt" in chains_by_method
     assert "adaptive_stm" in chains_by_method
     assert "adaptive_stm" in surrogates_by_method
+
+
+def _small_comparison(n_jobs: int, **kwargs: Any) -> tuple[dict[str, Any], dict[str, list[Any]]]:
+    problem = _make_problem()
+    surrogate, X, _Y = build_initial_surrogate(problem, np.random.default_rng(5), n_init=8, kernel="rbf")
+    config = ConvergenceConfig(chunk_size=20, max_total_coarse_evals=40, rhat_threshold=1e-9, min_ess=1.0, n_jobs=n_jobs)
+    results, chains, _ = run_convergence_driven_comparison(
+        problem, seed_X=X, seed_surrogate=surrogate, n_chains=2, gamma_threshold=0.01, max_adapt_coarse_evals=40,
+        max_subchain=5, convergence=config, seed_base=7000, **kwargs,
+    )
+    return results, chains
+
+
+@_IGNORE_RHAT_DIVIDE_BY_ZERO
+@_IGNORE_SUBSAMPLING_RATE_DEPRECATION
+def test_comparison_is_reproducible_and_independent_of_n_jobs() -> None:
+    np.random.seed(1)
+    results, first = _small_comparison(1)
+    after = np.random.get_state()[1].copy()
+    np.random.seed(2)
+    _, second = _small_comparison(2)
+
+    for method in ("hf_only", "adaptive_surrogate_mcmc", "adaptive_stm"):
+        for a, b in zip(first[method], second[method], strict=True):
+            np.testing.assert_array_equal(a.samples, b.samples)
+        assert not np.array_equal(first[method][0].samples, first[method][1].samples)
+    # The caller's own global random state is left as it was.
+    np.random.seed(1)
+    np.testing.assert_array_equal(after, np.random.get_state()[1])
+
+    # HF solves of the adaptive phase are part of the total.
+    pooled = results["adaptive_stm"]["pooled"]
+    adapt = [int(np.sum(c.extras.used_hf)) for c in first["adaptive_stm_adapt"]]
+    assert min(adapt) > 0 and pooled["n_adapt_hf"] == adapt
+    assert pooled["n_hf_calls"] == 8 + sum(adapt) + pooled["n_hf_calls_online"]
+
+
+@_IGNORE_RHAT_DIVIDE_BY_ZERO
+@_IGNORE_SUBSAMPLING_RATE_DEPRECATION
+def test_shared_adaptive_phase_counts_hf_once_and_gives_different_chains() -> None:
+    results, chains = _small_comparison(1, methods=("adaptive_stm",), shared_adaptive_stm_phase=True)
+    adapt = int(np.sum(chains["adaptive_stm_adapt"][0].extras.used_hf))
+    assert results["adaptive_stm"]["pooled"]["n_adapt_hf"] == [adapt, 0]
+    a, b = chains["adaptive_stm"]
+    assert not np.array_equal(a.samples, b.samples)
+
+
+def test_chain_starts_differ_by_default_and_accept_explicit_points() -> None:
+    problem = _make_problem()
+    starts = _chain_starts(problem, None, n_chains=3, seed_base=0)
+    assert starts.shape == (3, 2) and len(np.unique(starts, axis=0)) == 3
+    np.testing.assert_array_equal(starts, _chain_starts(problem, None, n_chains=3, seed_base=0))
+    np.testing.assert_array_equal(_chain_starts(problem, starts[0], n_chains=2, seed_base=0), starts[[0, 0]])
+    with pytest.raises(ValueError, match="one row per chain"):
+        _chain_starts(problem, starts, n_chains=2, seed_base=0)

@@ -12,6 +12,9 @@ from numpy.typing import ArrayLike, NDArray
 from scipy.stats import multivariate_normal, norm
 from solver_hf import LeftVentricle, Tissue
 
+from gp_active_mcmc.inference import ActiveGPLogLike
+from gp_active_mcmc.verification import methods
+
 FloatArray = NDArray[np.float64]
 RESULTS_DIR = Path(__file__).parent / "results"
 
@@ -34,6 +37,22 @@ def to_tissue(theta: ArrayLike) -> Tissue:
     )
 
 
+class DiagonalGPLogLike(ActiveGPLogLike):
+    """Same value as `ActiveGPLogLike` for a diagonal covariance, without the dense
+    (n_obs x n_obs) inverse and determinant it computes at every coarse step."""
+
+    def loglike(self, y_pred: Any) -> float:
+        mean = np.asarray(y_pred, dtype=float)
+        variance = getattr(y_pred, "variance", None)
+        var = np.diag(self.cov) + (0.0 if variance is None else np.asarray(variance))
+        return float(-0.5 * np.sum((self.data - mean) ** 2 / var + np.log(var)))
+
+
+# Set on import, so that worker processes, which import this module to unpickle the
+# problem, use it as well.
+methods.ActiveGPLogLike = DiagonalGPLogLike  # type: ignore[misc]
+
+
 class StifferScarPrior:
     """Independent Gaussian prior restricted to scars at least as stiff as healthy muscle.
 
@@ -52,6 +71,7 @@ class StifferScarPrior:
         return np.where(t[..., self._i] >= 0.0, self._gaussian.logpdf(t) - self._log_mass, -np.inf)[()]
 
     def rvs(self, size: int = 1, random_state: Any = None) -> FloatArray:
+        random_state = np.random.default_rng() if random_state is None else random_state
         x = np.atleast_2d(self._gaussian.rvs(size=size, random_state=random_state))
         while (bad := x[:, self._i] < 0.0).any():
             x[bad, self._i] = norm.rvs(

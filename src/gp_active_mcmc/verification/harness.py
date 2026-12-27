@@ -112,6 +112,7 @@ def _attach_pooled_summary(
     n_offline_hf: int | list[int],
     reference: _PosteriorReference | None = None,
     n_coarse_eval_units: int | list[int] | None = None,
+    n_adapt_hf: list[int] | None = None,
 ) -> None:
     reference_mean = None if reference is None else reference.mean
     reference_cov = None if reference is None else reference.cov
@@ -121,6 +122,7 @@ def _attach_pooled_summary(
         burn_in=run["burn_in"] or 0,
         n_offline_hf=n_offline_hf,
         n_coarse_eval_units=n_coarse_eval_units,
+        n_adapt_hf=n_adapt_hf,
         reference_mean=reference_mean,
         reference_cov=reference_cov,
     )
@@ -132,6 +134,21 @@ def _reference_from_run(run: dict[str, Any]) -> _PosteriorReference:
         mean=np.asarray(pooled["posterior_mean"]),
         cov=np.asarray(pooled["posterior_cov"]),
     )
+
+
+def _chain_starts(problem: Problem, theta0: FloatArray | None, *, n_chains: int, seed_base: int) -> FloatArray:
+    """One starting point per chain, shape ``(n_chains, d)``. By default independent prior
+    draws that depend only on `seed_base`, so every method gets the same set and R-hat
+    compares chains that started apart. A single point ``(d,)`` is used for all chains."""
+    if theta0 is None:
+        rng = set_seed(999 + seed_base)
+        return np.array([problem.prior.rvs(random_state=rng) for _ in range(n_chains)], dtype=float)
+    starts = np.asarray(theta0, dtype=float)
+    if starts.ndim == 1:
+        starts = np.tile(starts, (n_chains, 1))
+    if starts.shape[0] != n_chains:
+        raise ValueError(f"theta0 must have one row per chain. Got {starts.shape[0]} rows for {n_chains} chains.")
+    return starts
 
 
 def _run_method_and_summarize(
@@ -199,14 +216,12 @@ def run_hf_only_reference(
         ...), in the exact shape `run_convergence_driven_comparison`'s own `results["hf_only"]`
         has. `hf_chains`: one `MCMCChain` per replicate.
     """
-    if theta0 is None:
-        theta0 = np.asarray(problem.prior.rvs(random_state=set_seed(999 + seed_base)), dtype=float)
+    starts = _chain_starts(problem, theta0, n_chains=n_chains, seed_base=seed_base)
     param_names = problem.param_names
-    theta0_fixed = theta0
 
     def _make_hf_only_init(i: int) -> Callable[[], _ChunkState]:
         return lambda: _init_hf_only_state(
-            problem, seed=seed_base + _SEED_OFFSETS["hf_only"] + i, theta0=theta0_fixed
+            problem, seed=seed_base + _SEED_OFFSETS["hf_only"] + i, theta0=starts[i]
         )
 
     hf_init_fns: list[Callable[[], _ChunkState]] = [_make_hf_only_init(i) for i in range(n_chains)]
@@ -246,7 +261,7 @@ def _init_adaptive_stm_production_states_independent(
     def _one_adaptive_phase(i: int) -> tuple[_ChunkState, dict[str, Any], MCMCChain]:
         return _init_adaptive_stm_production_state(
             problem, surrogate=surrogate, gamma_threshold=gamma_threshold,
-            max_adapt_coarse_evals=max_adapt_coarse_evals, seed=seed_base + i, theta0=theta0,
+            max_adapt_coarse_evals=max_adapt_coarse_evals, seed=seed_base + i, theta0=theta0[i],
             online_learning=online_learning, max_subchain=max_subchain,
         )
 
@@ -285,6 +300,9 @@ def run_convergence_driven_comparison(
     cache and silently ignored (`hf_only` is recomputed instead), rather than risking a
     result computed under a different replicate count.
 
+    `theta0`: one starting point per chain ``(n_chains, d)``, used by every method, or a
+    single point ``(d,)`` for all chains. Defaults to independent prior draws.
+
     By default (`sync_adaptive_surrogate_mcmc=False`, `shared_adaptive_stm_phase=False`)
     every replicate of every surrogate-based method learns fully on its own: its own HF
     points, its own `PODGPSurrogate.refit_pod()` cadence, its own `adaptive_stm` freeze
@@ -311,8 +329,7 @@ def run_convergence_driven_comparison(
     """
     n_init = int(seed_X.shape[0])
     param_names = problem.param_names
-    if theta0 is None:
-        theta0 = np.asarray(problem.prior.rvs(random_state=set_seed(999 + n_init + seed_base)), dtype=float)
+    starts = _chain_starts(problem, theta0, n_chains=n_chains, seed_base=seed_base)
 
     results: dict[str, Any] = {}
     chains_by_method: dict[str, list[MCMCChain]] = {}
@@ -324,14 +341,14 @@ def run_convergence_driven_comparison(
     def _make_adaptive_surrogate_mcmc_init(seed_offset: int, i: int) -> Callable[[], _ChunkState]:
         return lambda: _init_adaptive_surrogate_mcmc_state(
             problem, surrogate=seed_surrogate, gamma_threshold=gamma_threshold,
-            seed=seed_base + seed_offset + i, theta0=theta0, online_learning=online_learning,
+            seed=seed_base + seed_offset + i, theta0=starts[i], online_learning=online_learning,
         )
 
     if hf_only_reference is not None and len(hf_only_reference[1]) == n_chains:
         hf_run, hf_chains = hf_only_reference
     else:
         hf_run, hf_chains = run_hf_only_reference(
-            problem, n_chains=n_chains, convergence=convergence, seed_base=seed_base, theta0=theta0,
+            problem, n_chains=n_chains, convergence=convergence, seed_base=seed_base, theta0=starts,
         )
     chains_by_method["hf_only"] = hf_chains
     results["hf_only"] = hf_run
@@ -366,7 +383,7 @@ def run_convergence_driven_comparison(
         print(f"--- adaptive_stm: running 1 shared adaptive phase (coarse-eval ceiling={adaptive_stm_ceiling}) ---")
         shared_state, shared_adapt_meta, shared_adapt_chain = _init_adaptive_stm_production_state(
             problem, surrogate=seed_surrogate, gamma_threshold=gamma_threshold,
-            max_adapt_coarse_evals=adaptive_stm_ceiling, seed=seed_base + _SEED_OFFSETS["adaptive_stm"], theta0=theta0,
+            max_adapt_coarse_evals=adaptive_stm_ceiling, seed=seed_base + _SEED_OFFSETS["adaptive_stm"], theta0=starts[0],
             online_learning=online_learning, max_subchain=max_subchain,
         )
         assert shared_state.model is not None  # always set by _init_adaptive_stm_production_state
@@ -376,9 +393,10 @@ def run_convergence_driven_comparison(
         print(f"--- adaptive_stm: adaptive phase done (frozen_rate={frozen_rate}), starting {n_chains} production chains ---")
         adaptive_stm_states = [
             _init_adaptive_stm_production_state_from_frozen(
-                problem, frozen_model=shared_frozen_model, frozen_rate=frozen_rate, theta0=theta_last
+                problem, frozen_model=shared_frozen_model, frozen_rate=frozen_rate, theta0=theta_last,
+                seed=seed_base + _SEED_OFFSETS["adaptive_stm"] + 1 + i,
             )
-            for _ in range(n_chains)
+            for i in range(n_chains)
         ]
         adaptive_stm_metas = [shared_adapt_meta] * n_chains
         adaptive_stm_adapt_chains = [shared_adapt_chain] * n_chains
@@ -387,7 +405,7 @@ def run_convergence_driven_comparison(
         per_chain = _init_adaptive_stm_production_states_independent(
             problem, surrogate=seed_surrogate, gamma_threshold=gamma_threshold,
             max_adapt_coarse_evals=adaptive_stm_ceiling, seed_base=seed_base + _SEED_OFFSETS["adaptive_stm"],
-            n_chains=n_chains, theta0=theta0, online_learning=online_learning, max_subchain=max_subchain,
+            n_chains=n_chains, theta0=starts, online_learning=online_learning, max_subchain=max_subchain,
             n_jobs=convergence.n_jobs, parallel_backend=convergence.parallel_backend,
         )
         adaptive_stm_states = [state for state, _meta, _chain in per_chain]
@@ -429,8 +447,15 @@ def run_convergence_driven_comparison(
         problem,
         n_offline_hf=n_init,
         n_coarse_eval_units=adaptive_stm_production_coarse_evals,
+        # A shared adaptive phase was paid for once, independent ones once per chain.
+        n_adapt_hf=[
+            meta["n_hf"] if i == 0 or not shared_adaptive_stm_phase else 0 for i, meta in enumerate(adaptive_stm_metas)
+        ],
         reference=hf_reference,
     )
+    adaptive_stm_run["acceptance_per_chain"] = [
+        float(np.mean(np.any(np.diff(c.samples, axis=0) != 0, axis=1))) for c in adaptive_stm_chains
+    ]
     adaptive_stm_run["adapt_metas"] = adaptive_stm_metas
     results["adaptive_stm"] = adaptive_stm_run
     chains_by_method["adaptive_stm_adapt"] = adaptive_stm_adapt_chains
