@@ -26,7 +26,7 @@ THETA_TRUE = np.array([0.1, 1.4, 0.7, 0.5, 0.1, 54.0, -66.0, 0.15])
 
 SIGMA_OBS = 0.5  # mm
 KERNEL, GAMMA_THRESHOLD = "matern52", 0.1 * SIGMA_OBS
-N_INIT, MAX_SUBCHAIN = 25, 250  # as in the other cases
+N_INIT, MAX_SUBCHAIN = 25, 100  # as in the other cases
 H_INFERENCE, H_DATA = 9.0, 5.5  # data come from a finer mesh, avoiding an inverse crime
 
 

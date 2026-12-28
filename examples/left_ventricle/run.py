@@ -129,7 +129,7 @@ def main() -> None:
     parser.add_argument("--patience", type=int, default=5, help="Accuracy checks in a row that end adaptation.")
     parser.add_argument("--adapt-rhat", type=lambda s: None if s == "none" else float(s), default=1.1,
                         help="End adaptation once R-hat across the chains is at most this value ('none' to switch off).")
-    parser.add_argument("--share-every", type=lambda s: None if s == "none" else int(s), default=250,
+    parser.add_argument("--share-every", type=lambda s: None if s == "none" else int(s), default=100,
                         help="Chains train one common surrogate, exchanging points every N steps ('none': one each).")
     parser.add_argument("--rank-energy-threshold", type=float, default=0.9999, help="Used with --tau none.")
     parser.add_argument("--max-adapt", type=int, default=10_000, help="Surrogate steps allowed in the adaptive phase.")

@@ -455,8 +455,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "every surrogate passes its checks. With 'none', each chain stops on its own checks.",
     )
     design.add_argument(
-        "--share-every", type=lambda s: None if s == "none" else int(s), default=250,
-        help="All chains train one common surrogate and exchange their HF points every N surrogate steps (default 250). "
+        "--share-every", type=lambda s: None if s == "none" else int(s), default=100,
+        help="All chains train one common surrogate and exchange their HF points every N surrogate steps (default 100). "
         "With 'none', each chain trains its own; needed with '--adapt-rhat none'.",
     )
 
