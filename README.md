@@ -97,7 +97,7 @@ python examples/toy_problem/run_forward_toy.py
 | 0 | check: builds the meshes, compiles the solver and times one HF solve per problem |
 | 1 | HF-only reference, needed by parts 2 and 3 |
 | 2 | training study: surrogate error against the number of HF solves |
-| 3 | sampling study: HF solves until the chains have converged, for this method, Latin hypercube training and Riccius et al. |
+| 3 | sampling study: HF solves until the chains have converged, for this method, Latin hypercube training and Riccius et al. (one surrogate per chain as published, and with a shared one) |
 | 4 | figures and table |
 
 ```bash

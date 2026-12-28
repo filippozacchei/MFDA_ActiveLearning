@@ -2,8 +2,11 @@
 
 - `ours`: the common surrogate is trained by the chains, stops by its own rule and is then frozen;
 - `lhs_N`: a surrogate trained on a Latin hypercube of N points over the prior;
-- `riccius`: the chains sample the surrogate itself and train it online: the HF model is called only
-  where the surrogate is uncertain, and nothing corrects the posterior (Riccius et al., 2026).
+- `riccius`: every chain samples a surrogate of its own and trains it online: the HF model is called
+  only where the surrogate is uncertain, and nothing corrects the posterior. This follows Algorithm 1
+  of Riccius et al. (2026), with our POD-GP in place of their GP of the log-likelihood;
+- `riccius_shared`: the same, but the chains train one common surrogate, as those of `ours` do. It
+  separates what sharing brings from what the HF correction brings.
 
 `ours` and `lhs_N` sample alike: frozen surrogate, HF correction after every subchain. All methods
 have the same random starts and the same convergence test, and all solves count, training included.
@@ -54,7 +57,7 @@ from gp_active_mcmc.verification.metrics import gaussian_wasserstein2
 from gp_active_mcmc.verification.rounds import ConvergenceConfig, run_until_rhat_converged
 
 LHS_SIZES = (50, 100, 200, 400)
-METHODS = ("ours", "riccius", *(f"lhs_{n}" for n in LHS_SIZES))
+METHODS = ("ours", "riccius", "riccius_shared", *(f"lhs_{n}" for n in LHS_SIZES))
 
 
 def sharing(common: PODGPSurrogate) -> Any:
@@ -68,7 +71,7 @@ def sharing(common: PODGPSurrogate) -> Any:
 
 
 def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jobs: int) -> dict[str, Any]:
-    m, t0, share, common = load_case(case), time.time(), None, None
+    m, t0, share = load_case(case), time.time(), None
     problem = m.build_problem(problem_seed=seed)
     with open(os.devnull, "w") as null, contextlib.redirect_stdout(null):
         if method == "ours":
@@ -80,7 +83,7 @@ def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jo
                 "trained_to_limit": bool(metas[0]["converged_adaptive"]), "training_rhat": metas[0]["adapt_rhat"],
                 "training_steps": [meta["adapt_coarse_evals_used"] for meta in metas],
             }
-        elif method == "riccius":
+        elif method in ("riccius", "riccius_shared"):
             surrogate, X, _ = initial_design(m, problem, seed)
             hf_training, training = len(X), {}
             states = [
@@ -90,8 +93,9 @@ def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jo
                 )
                 for i, start in enumerate(chain_starts(problem, seed))
             ]
-            common = states[0].model.lf_model.copy()
-            share = sharing(common)
+            if method == "riccius_shared":
+                common = states[0].model.lf_model.copy()
+                share = sharing(common)
         else:
             hf_training, training = int(method.removeprefix("lhs_")), {}
             X = latin_hypercube(problem.prior, hf_training, np.random.default_rng([seed, hf_training, 0]))
@@ -114,12 +118,13 @@ def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jo
     test = np.random.default_rng(seed).multivariate_normal(*posterior, size=n_test)
     test = [x for x in test if np.isfinite(problem.prior.logpdf(x))]
     y_hf = solve_all(problem, test, n_jobs)
-    if common is None:
-        hf_sampling = sum(int(np.sum(c.extras.used_hf)) for c in run["chains"])
-        models = [s.model for s in states]
-    else:  # every HF solve became a training point
-        hf_sampling = len(common.X_history) - hf_training
+    if method.startswith("riccius"):  # every HF solve became a training point
         models = [s.model.freeze() for s in run["final_states"]]
+        learned = [len(model.lf_model.X_history) - hf_training for model in models]
+        hf_sampling = learned[0] if share else sum(learned)
+    else:
+        models = [s.model for s in states]
+        hf_sampling = sum(int(np.sum(c.extras.used_hf)) for c in run["chains"])
     return {
         "seed": seed, "method": method, "converged": bool(run["converged"]),
         "hf_training": hf_training, "hf_sampling": hf_sampling, "hf_total": hf_training + hf_sampling,

@@ -92,12 +92,12 @@ def plot_points(points: dict[str, np.ndarray], problem: Any, posterior: Any, out
 
 def print_table(rows: list[dict[str, Any]]) -> None:
     """Medians over the problems; the totals of runs that did not converge are what they had spent."""
-    print(f"{'method':<10}{'converged':>11}{'training':>10}{'sampling':>10}{'total':>8}{'accepted':>10}{'W2 to HF-only':>15}")
-    for k in sorted({r["method"] for r in rows}, key=lambda k: (k != "ours", int(k.partition("_")[2] or 0))):
+    print(f"{'method':<15}{'converged':>11}{'training':>10}{'sampling':>10}{'total':>8}{'accepted':>10}{'W2 to HF-only':>15}")
+    for k in sorted({r["method"] for r in rows}, key=lambda k: (k != "ours", k.startswith("lhs"), int(k[4:]) if k.startswith("lhs") else len(k))):
         q = [r for r in rows if r["method"] == k]
         med = {c: np.median([r[c] for r in q]) for c in ("hf_training", "hf_sampling", "hf_total")}
         print(
-            f"{k:<10}{sum(r['converged'] for r in q):>5} of {len(q):<3}{med['hf_training']:>9.0f}{med['hf_sampling']:>10.0f}"
+            f"{k:<15}{sum(r['converged'] for r in q):>5} of {len(q):<3}{med['hf_training']:>9.0f}{med['hf_sampling']:>10.0f}"
             f"{med['hf_total']:>8.0f}{np.median([np.mean(r['acceptance']) for r in q]):>10.1%}"
             f"{np.median([r['w2_to_hf_only'] for r in q]):>15.4f}"
         )
