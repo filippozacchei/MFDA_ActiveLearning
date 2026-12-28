@@ -30,3 +30,6 @@ outputs/
 *.egg-info/
 build/
 dist/
+
+# Superseded results, kept locally
+archive/

@@ -5,6 +5,7 @@ there. `n_chains` replicates advance in synchronized joblib-parallel rounds of
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
@@ -237,15 +238,33 @@ def run_hf_only_reference(
     return hf_run, hf_chains
 
 
-# Coarse evaluations each chain advances between two R-hat tests (a multiple of the 100-step chunk).
+# Coarse evaluations each chain advances between two R-hat tests.
 _ADAPT_ROUND = 500
 
 
-def _adapt_one_round(phase: _AdaptivePhase, max_coarse_evals: int) -> _AdaptivePhase:
-    chunks = iter(range(1, _ADAPT_ROUND // 100 + 1))
+def _adapt_one_round(phase: _AdaptivePhase, max_coarse_evals: int, steps: int = _ADAPT_ROUND) -> _AdaptivePhase:
+    chunk_size = min(steps, max(100, phase.hook.state.subchain_length))
+    chunks = iter(range(1, steps // chunk_size + 1))
     return _advance_adaptive_phase(
-        phase, max_coarse_evals=max_coarse_evals, stop_check=lambda: next(chunks) == _ADAPT_ROUND // 100
+        phase, max_coarse_evals=max_coarse_evals, chunk_size=chunk_size,
+        stop_check=lambda: next(chunks) == steps // chunk_size,
     )
+
+
+def _share_points(phases: list[_AdaptivePhase], common: PODGPSurrogate) -> None:
+    """Adds every chain's new HF points to `common`, one by one so that its usual refit
+    schedule applies, then gives each chain its own copy of it."""
+    assert common.X_history is not None
+    n_known = len(common.X_history)
+    for phase in phases:
+        learned = cast(PODGPSurrogate, phase.model.lf_model)
+        assert learned.X_history is not None and learned.Y_history is not None
+        for x, y in zip(learned.X_history[n_known:], learned.Y_history[n_known:], strict=True):
+            common.update(x, y)
+    for phase in phases:
+        phase.model.lf_model = copy.deepcopy(common)  # with its refit counters
+        phase.model._last_coarse_theta = None  # computed with the replaced surrogate
+        phase.model._last_coarse_output = None
 
 
 def _second_half_rhat(phases: list[_AdaptivePhase], param_names: tuple[str, ...]) -> float:
@@ -257,20 +276,28 @@ def _second_half_rhat(phases: list[_AdaptivePhase], param_names: tuple[str, ...]
 
 
 def _adapt_until_chains_agree(
-    parallel: Any, phases: list[_AdaptivePhase], *, problem: Problem, max_coarse_evals: int, rhat_threshold: float
+    parallel: Any, phases: list[_AdaptivePhase], *, problem: Problem, max_coarse_evals: int, rhat_threshold: float,
+    share_every: int | None = None,
 ) -> list[tuple[_ChunkState, dict[str, Any], MCMCChain]]:
     """Advances all adaptive phases in rounds and ends them together, once every surrogate
     passes its own checks and R-hat across the chains is at most `rhat_threshold`. Chains
-    exchange nothing but samples, and only for this test."""
+    exchange nothing but samples, and only for this test, unless `share_every` is set: then
+    they also train one common surrogate (see `OnlineLearningConfig.share_every`)."""
+    common = None if share_every is None else cast(PODGPSurrogate, phases[0].model.lf_model).copy()
     while True:
-        phases = parallel(joblib.delayed(_adapt_one_round)(p, max_coarse_evals) for p in phases)
+        if common is None or share_every is None:
+            phases = parallel(joblib.delayed(_adapt_one_round)(p, max_coarse_evals) for p in phases)
+        else:
+            for _ in range(max(1, _ADAPT_ROUND // share_every)):
+                phases = parallel(joblib.delayed(_adapt_one_round)(p, max_coarse_evals, share_every) for p in phases)
+                _share_points(phases, common)
         rhat = _second_half_rhat(phases, problem.param_names)
         accurate = [bool(p.hook.has_converged()) for p in phases]
         done = all(accurate) and rhat <= rhat_threshold
         steps = min(p.coarse_evals_used for p in phases)
         print(
             f"  [adaptive_stm] adapting: {steps} coarse evals, R-hat across chains {rhat:.3f}, "
-            f"accurate surrogates {sum(accurate)}/{len(phases)}, HF {sum(int(np.sum(u)) for p in phases for u in p.used_hf)}",
+            f"accurate surrogates {sum(accurate)}/{len(phases)}, HF {sum(p.n_hf for p in phases)}",
             flush=True,
         )
         if done or steps >= max_coarse_evals:
@@ -328,7 +355,7 @@ def _init_adaptive_stm_production_states_independent(
             ]
             return _adapt_until_chains_agree(
                 parallel, phases, problem=problem, max_coarse_evals=max_adapt_coarse_evals,
-                rhat_threshold=online_learning.adapt_rhat,
+                rhat_threshold=online_learning.adapt_rhat, share_every=online_learning.share_every,
             )
         results: list[tuple[_ChunkState, dict[str, Any], MCMCChain]] = parallel(
             joblib.delayed(_one_adaptive_phase)(i) for i in range(n_chains)

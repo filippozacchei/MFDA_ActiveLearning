@@ -434,7 +434,6 @@ def sample_adaptive_active_chain(
 
     while coarse_done < n_coarse_evals:
         remaining = n_coarse_evals - coarse_done
-        coarse_budget = min(config.chunk_size, remaining)
 
         adaptive = getattr(model, "adaptive", None)
         if adaptive is None or getattr(adaptive, "state", None) is None:
@@ -442,6 +441,8 @@ def sample_adaptive_active_chain(
         subchain_nominal = int(adaptive.state.subchain_length)
         if subchain_nominal <= 0:
             raise ValueError("adaptive.state.subchain_length must be positive.")
+        # A chunk holds at least one whole subchain, so chunk_size never caps its length.
+        coarse_budget = min(max(config.chunk_size, subchain_nominal), remaining)
 
         subsampling_rate = min(subchain_nominal, coarse_budget)
 

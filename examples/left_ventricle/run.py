@@ -20,10 +20,21 @@ from typing import Any
 
 import joblib
 import numpy as np
-from lv_methods import PARAM_NAMES, RESULTS_DIR, HFForward, Problem, build_problem
+from lv_methods import (
+    GAMMA_THRESHOLD,
+    KERNEL,
+    MAX_SUBCHAIN,
+    N_INIT,
+    PARAM_NAMES,
+    RESULTS_DIR,
+    HFForward,
+    Problem,
+    build_problem,
+)
 
 from gp_active_mcmc.verification.design import OnlineLearningConfig, build_initial_surrogate
 from gp_active_mcmc.verification.harness import (
+    _chain_starts,
     run_convergence_driven_comparison,
     run_hf_only_reference,
 )
@@ -40,21 +51,11 @@ def solve_design(problem: Problem, *, seed: int, n_init: int, learning: OnlineLe
     Y = joblib.Parallel(n_jobs=n_jobs)(joblib.delayed(HFForward())(x) for x in X)
     problem.hf_forward.memo = {x.tobytes(): y for x, y in zip(X, Y, strict=True)}
     result = build_initial_surrogate(
-        problem, np.random.default_rng(1_000 + seed), n_init=n_init, kernel="matern52",
+        problem, np.random.default_rng(1_000 + seed), n_init=n_init, kernel=KERNEL,
         rank_energy_threshold=learning.rank_energy_threshold, tau=learning.tau,
     )
     problem.hf_forward.memo = {}
     return result
-
-
-def chain_starts(problem: Problem, how: str, X: Any, Y: Any, *, n_chains: int, seed_base: int) -> Any:
-    """`prior`: independent prior draws (the harness default). `design`: the initial HF
-    solves with the highest posterior density, one per chain. No extra solves either way."""
-    if how == "prior":
-        rng = np.random.default_rng(999 + seed_base)
-        return np.array([problem.prior.rvs(random_state=rng) for _ in range(n_chains)])
-    logpost = -0.5 * np.sum((Y - problem.y_obs) ** 2, axis=1) / problem.sigma_obs**2 + problem.prior.logpdf(X)
-    return np.asarray(X)[np.argsort(logpost)[::-1][:n_chains]]
 
 
 def reference(problem: Problem, path: Path, key: dict[str, Any], **kwargs: Any) -> Any:
@@ -75,11 +76,11 @@ def run_seed(seed: int, args: argparse.Namespace) -> None:
     out.mkdir(parents=True, exist_ok=True)
     problem = build_problem(problem_seed=seed)
     learning = OnlineLearningConfig(
-        pod_refit_every=25, pod_refit_max=10, rank_energy_threshold=args.rank_energy_threshold, tau=args.tau,
-        patience=args.patience, adapt_rhat=args.adapt_rhat,
+        pod_refit_every=25, pod_refit_max=None, rank_energy_threshold=args.rank_energy_threshold, tau=args.tau,
+        patience=args.patience, adapt_rhat=args.adapt_rhat, share_every=args.share_every,
     )
-    surrogate, X, Y = solve_design(problem, seed=seed, n_init=args.n_init, learning=learning, n_jobs=args.n_jobs)
-    starts = chain_starts(problem, args.starts, X, Y, n_chains=args.n_chains, seed_base=seed_base)
+    surrogate, X, _ = solve_design(problem, seed=seed, n_init=args.n_init, learning=learning, n_jobs=args.n_jobs)
+    starts = _chain_starts(problem, None, n_chains=args.n_chains, seed_base=seed_base)  # random prior draws
     print(f"[seed {seed}] design done, POD rank {surrogate.pod.rank}, {time.time() - t0:.0f}s", flush=True)
 
     shared = {"min_ess": args.min_ess, "burn_in_fraction": 0.1, "n_jobs": args.n_jobs}
@@ -94,10 +95,10 @@ def run_seed(seed: int, args: argparse.Namespace) -> None:
         return
 
     results, chains, surrogates = run_convergence_driven_comparison(
-        problem, seed_X=X, seed_surrogate=surrogate, n_chains=args.n_chains, gamma_threshold=0.1 * problem.sigma_obs,
+        problem, seed_X=X, seed_surrogate=surrogate, n_chains=args.n_chains, gamma_threshold=GAMMA_THRESHOLD,
         max_adapt_coarse_evals=MAX_BASELINE_HF, adaptive_stm_adapt_coarse_evals=args.max_adapt,
         convergence=config, theta0=starts, seed_base=seed_base,
-        methods=("adaptive_surrogate_mcmc", "adaptive_stm"), online_learning=learning, max_subchain=50,
+        methods=("adaptive_surrogate_mcmc", "adaptive_stm"), online_learning=learning, max_subchain=MAX_SUBCHAIN,
         hf_only_reference=hf_reference,
     )
     row = {
@@ -122,14 +123,15 @@ def main() -> None:
     parser.add_argument("--tag", default="", help="Suffix of the results folder.")
     parser.add_argument("--n-chains", type=int, default=5)
     parser.add_argument("--n-jobs", type=int, default=5, help="Worker processes, at most one per chain is useful.")
-    parser.add_argument("--n-init", type=int, default=50, help="Initial HF solves.")
+    parser.add_argument("--n-init", type=int, default=N_INIT, help="Initial HF solves.")
     parser.add_argument("--tau", type=lambda s: None if s == "none" else float(s), default=0.5,
                         help="Accuracy setting, see OnlineLearningConfig ('none' to switch off).")
     parser.add_argument("--patience", type=int, default=5, help="Accuracy checks in a row that end adaptation.")
     parser.add_argument("--adapt-rhat", type=lambda s: None if s == "none" else float(s), default=1.1,
                         help="End adaptation once R-hat across the chains is at most this value ('none' to switch off).")
+    parser.add_argument("--share-every", type=lambda s: None if s == "none" else int(s), default=250,
+                        help="Chains train one common surrogate, exchanging points every N steps ('none': one each).")
     parser.add_argument("--rank-energy-threshold", type=float, default=0.9999, help="Used with --tau none.")
-    parser.add_argument("--starts", choices=["prior", "design"], default="prior", help="Where the chains start.")
     parser.add_argument("--max-adapt", type=int, default=10_000, help="Surrogate steps allowed in the adaptive phase.")
     parser.add_argument("--chunk", type=int, default=500, help="Surrogate steps per round.")
     parser.add_argument("--max-coarse", type=int, default=50_000, help="Surrogate steps allowed per chain.")

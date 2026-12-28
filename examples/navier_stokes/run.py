@@ -325,6 +325,7 @@ def run_one_seed(
             "tau": online_learning.tau,
             "patience": online_learning.patience,
             "adapt_rhat": online_learning.adapt_rhat,
+            "share_every": online_learning.share_every,
             "pod_refit_every": online_learning.pod_refit_every,
             "pod_refit_max": online_learning.pod_refit_max,
             "max_subchain": max_subchain,
@@ -387,6 +388,7 @@ def run_one_seed(
         "tau": online_learning.tau,
         "patience": online_learning.patience,
         "adapt_rhat": online_learning.adapt_rhat,
+        "share_every": online_learning.share_every,
         "pod_refit_every": online_learning.pod_refit_every,
         "pod_refit_max": online_learning.pod_refit_max,
         "max_subchain": max_subchain,
@@ -451,6 +453,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--adapt-rhat", type=lambda s: None if s == "none" else float(s), default=1.1,
         help="End all adaptive phases together, once R-hat across the chains is at most this value (default 1.1) and "
         "every surrogate passes its checks. With 'none', each chain stops on its own checks.",
+    )
+    design.add_argument(
+        "--share-every", type=lambda s: None if s == "none" else int(s), default=250,
+        help="All chains train one common surrogate and exchange their HF points every N surrogate steps (default 250). "
+        "With 'none', each chain trains its own; needed with '--adapt-rhat none'.",
     )
 
     problem = parser.add_argument_group("problem / methods")
@@ -530,7 +537,7 @@ def main() -> None:
     online_learning = OnlineLearningConfig(
         pod_refit_every=args.pod_refit_every, pod_refit_max=args.pod_refit_max,
         rank_energy_threshold=args.rank_energy_threshold, rank_max=args.rank_max, tau=args.tau,
-        patience=args.patience, adapt_rhat=args.adapt_rhat,
+        patience=args.patience, adapt_rhat=args.adapt_rhat, share_every=args.share_every,
     )
 
     mode = "a" if args.start_seed > 0 and jsonl_path.exists() else "w"

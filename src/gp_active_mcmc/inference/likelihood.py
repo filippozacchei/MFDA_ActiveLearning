@@ -4,6 +4,7 @@ from typing import Any, cast
 
 import numpy as np
 import tinyDA as tda
+from numpy.typing import NDArray
 
 
 class ActiveGPLogLike(tda.AdaptiveGaussianLogLike):  # type: ignore[misc]
@@ -58,16 +59,10 @@ class ActiveGPLogLike(tda.AdaptiveGaussianLogLike):  # type: ignore[misc]
 
     Implementation detail
     ---------------------
-    For debugging and diagnostics, the covariance used for the most recent call is stored as:
-
-    - `total_cov`: the covariance actually used for this call
-    - `cov_inverse`: its inverse
-
-    Warnings
-    --------
-    This implementation recomputes a dense matrix inverse each call. For large `n_obs`,
-    a Cholesky-based implementation (solve rather than invert) is typically more stable
-    and faster.
+    With a diagonal observation covariance and no bias term, the total covariance is diagonal
+    as well and no matrix is built or inverted. Otherwise it is inverted at every call.
+    `total_cov` (the covariance used in the most recent call) and `cov_inverse` are available
+    for diagnostics either way.
 
     See Also
     --------
@@ -76,6 +71,33 @@ class ActiveGPLogLike(tda.AdaptiveGaussianLogLike):  # type: ignore[misc]
     [`ActiveMCMCModel`][gp_active_mcmc.inference.model.ActiveMCMCModel]
         Active model whose coarse path may return `CoarseOutput`.
     """
+
+    _total_diagonal: NDArray[np.float64] | None = None  # set when the last covariance was diagonal
+
+    @property
+    def total_cov(self) -> NDArray[np.float64]:
+        return self._total_cov if self._total_diagonal is None else np.diag(self._total_diagonal)
+
+    @total_cov.setter
+    def total_cov(self, value: NDArray[np.float64]) -> None:
+        self._total_cov = value
+
+    @property
+    def cov_inverse(self) -> NDArray[np.float64]:
+        return self._cov_inverse if self._total_diagonal is None else np.diag(1.0 / self._total_diagonal)
+
+    @cov_inverse.setter
+    def cov_inverse(self, value: NDArray[np.float64]) -> None:
+        self._cov_inverse = value
+
+    def _diagonal_noise(self) -> NDArray[np.float64] | None:
+        """The diagonal of the observation covariance, or None if it is not diagonal."""
+        if getattr(self, "_checked_cov", None) is not self.cov:
+            cov = np.asarray(self.cov, dtype=float)
+            diagonal = np.diag(cov).copy()
+            self._noise = diagonal if np.array_equal(cov, np.diag(diagonal)) and np.all(diagonal > 0) else None
+            self._checked_cov = self.cov
+        return self._noise
 
     def loglike(self, y_pred: Any) -> float:
         """Evaluate the Gaussian log-likelihood for a prediction.
@@ -109,15 +131,6 @@ class ActiveGPLogLike(tda.AdaptiveGaussianLogLike):  # type: ignore[misc]
                 f"({self.data.shape[0]})."
             )
 
-        total_cov = np.asarray(self.cov, dtype=float).copy()
-
-        cov_bias = getattr(self, "cov_bias", None)
-        if cov_bias is not None:
-            cb = np.asarray(cov_bias, dtype=float)
-            if cb.shape != total_cov.shape:
-                raise ValueError("cov_bias must have the same shape as covariance.")
-            total_cov += cb
-
         var = getattr(y_pred, "variance", None)
         if var is not None:
             var = np.atleast_1d(np.asarray(var, dtype=float))
@@ -125,6 +138,23 @@ class ActiveGPLogLike(tda.AdaptiveGaussianLogLike):  # type: ignore[misc]
                 raise ValueError("variance must have the same shape as mean.")
             if np.any(var < 0.0):
                 raise ValueError("variance must be non-negative.")
+
+        cov_bias = getattr(self, "cov_bias", None)
+        noise = self._diagonal_noise() if cov_bias is None or not np.any(cov_bias) else None
+        if noise is not None:
+            total = noise if var is None else noise + var
+            self._total_diagonal = total
+            return float(-0.5 * np.sum((mean - self.data) ** 2 / total + np.log(total)))
+        self._total_diagonal = None
+
+        total_cov = np.asarray(self.cov, dtype=float).copy()
+        if cov_bias is not None:
+            cb = np.asarray(cov_bias, dtype=float)
+            if cb.shape != total_cov.shape:
+                raise ValueError("cov_bias must have the same shape as covariance.")
+            total_cov += cb
+
+        if var is not None:
             total_cov += np.diag(var)
 
         self.total_cov = total_cov

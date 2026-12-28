@@ -99,6 +99,35 @@ def test_active_learning_offline_design_uses_the_tau_limit_when_given() -> None:
     assert n_train(gamma_threshold=1e6, tau=1e-9) == 15  # strict tau: runs to the cap despite gamma_threshold
 
 
+def test_active_learning_offline_design_can_ignore_its_limit() -> None:
+    problem = _make_problem()
+    rng = np.random.default_rng(4)
+    seed_X = np.asarray([problem.prior.rvs(random_state=rng) for _ in range(10)], dtype=float)
+    seed_Y = np.asarray([problem.hf_forward(x) for x in seed_X], dtype=float)
+    surrogate = active_learning_offline_design(
+        problem, seed_X, seed_Y, gamma_threshold=1e6, kernel="rbf", rng=rng, batch_size=5, max_total_budget=15,
+        stop_at_limit=False,
+    )
+    assert surrogate.gp.n_train == 15
+
+
+def test_active_learning_offline_design_prior_weighting_avoids_the_tails() -> None:
+    problem = _make_problem()
+    rng = np.random.default_rng(4)
+    seed_X = np.asarray([problem.prior.rvs(random_state=rng) for _ in range(10)], dtype=float)
+    seed_Y = np.asarray([problem.hf_forward(x) for x in seed_X], dtype=float)
+
+    def mean_logpdf(weight_by_prior: bool) -> float:
+        surrogate = active_learning_offline_design(
+            problem, seed_X, seed_Y, gamma_threshold=0.0, kernel="rbf", rng=np.random.default_rng(5),
+            batch_size=5, max_total_budget=25, weight_by_prior=weight_by_prior,
+        )
+        assert surrogate.X_history is not None
+        return float(np.mean(problem.prior.logpdf(surrogate.X_history[10:])))
+
+    assert mean_logpdf(True) > mean_logpdf(False)
+
+
 def test_active_learning_offline_design_respects_max_total_budget() -> None:
     problem = _make_problem()
     rng = np.random.default_rng(5)

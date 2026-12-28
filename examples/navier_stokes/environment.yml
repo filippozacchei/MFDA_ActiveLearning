@@ -18,9 +18,10 @@ channels:
   - conda-forge
 dependencies:
   - python=3.11
-  - fenics-dolfinx
+  - fenics-dolfinx=0.7.3  # the solvers use this version's interface
   - pyvista
-  - gmsh
+  - python-gmsh=4.15.*
+  - c-compiler  # dolfinx compiles its forms at run time
   - matplotlib
   - pandas
   - tqdm

@@ -12,9 +12,6 @@ from numpy.typing import ArrayLike, NDArray
 from scipy.stats import multivariate_normal, norm
 from solver_hf import LeftVentricle, Tissue
 
-from gp_active_mcmc.inference import ActiveGPLogLike
-from gp_active_mcmc.verification import methods
-
 FloatArray = NDArray[np.float64]
 RESULTS_DIR = Path(__file__).parent / "results"
 
@@ -28,6 +25,8 @@ PRIOR_STD = np.array([0.3, 0.5, 0.3, 0.1, 0.25, 8.0, 8.0, 0.25])
 THETA_TRUE = np.array([0.1, 1.4, 0.7, 0.5, 0.1, 54.0, -66.0, 0.15])
 
 SIGMA_OBS = 0.5  # mm
+KERNEL, GAMMA_THRESHOLD = "matern52", 0.1 * SIGMA_OBS
+N_INIT, MAX_SUBCHAIN = 25, 250  # as in the other cases
 H_INFERENCE, H_DATA = 9.0, 5.5  # data come from a finer mesh, avoiding an inverse crime
 
 
@@ -37,22 +36,6 @@ def to_tissue(theta: ArrayLike) -> Tissue:
         stiffness=2.0 * np.exp(t[0]), scar_factor=np.exp(t[1]), scar_angle=t[2], scar_height=t[3],
         scar_radius=18.0 * np.exp(t[4]), fibre_endo=t[5], fibre_epi=t[6], b_f=8.0 * np.exp(t[7]),
     )
-
-
-class DiagonalGPLogLike(ActiveGPLogLike):
-    """Same value as `ActiveGPLogLike` for a diagonal covariance, without the dense
-    (n_obs x n_obs) inverse and determinant it computes at every coarse step."""
-
-    def loglike(self, y_pred: Any) -> float:
-        mean = np.asarray(y_pred, dtype=float)
-        variance = getattr(y_pred, "variance", None)
-        var = np.diag(self.cov) + (0.0 if variance is None else np.asarray(variance))
-        return float(-0.5 * np.sum((self.data - mean) ** 2 / var + np.log(var)))
-
-
-# Set on import, so that worker processes, which import this module to unpickle the
-# problem, use it as well.
-methods.ActiveGPLogLike = DiagonalGPLogLike  # type: ignore[misc]
 
 
 class StifferScarPrior:

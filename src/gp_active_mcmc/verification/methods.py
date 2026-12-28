@@ -520,6 +520,9 @@ class _AdaptivePhase:
     samples: list[FloatArray]
     used_hf: list[NDArray[np.bool_]]
     coarse_evals_used: int = 0
+    # HF solves so far. Every one becomes a training point, so they are counted there: the
+    # sampler's `used_hf` flags repeat at chunk boundaries and miss the first solve.
+    n_hf: int = 0
 
     def chain(self) -> MCMCChain:
         return MCMCChain.from_arrays(
@@ -569,13 +572,14 @@ def _begin_adaptive_phase(
 
 
 def _advance_adaptive_phase(
-    phase: _AdaptivePhase, *, max_coarse_evals: int, stop_check: Callable[[], bool]
+    phase: _AdaptivePhase, *, max_coarse_evals: int, stop_check: Callable[[], bool], chunk_size: int = 100
 ) -> _AdaptivePhase:
-    """Continues the phase in chunks of 100 coarse evaluations until `stop_check` returns
+    """Continues the phase in chunks of `chunk_size` coarse evaluations until `stop_check` returns
     True after a chunk, or `max_coarse_evals` have been spent since the phase began."""
     remaining = max_coarse_evals - phase.coarse_evals_used
     if remaining <= 0:
         return phase
+    n_trained = cast(PODGPSurrogate, phase.model.lf_model).gp.n_train
     phase.model.log.used_hf.clear()  # flags are read back from the start of the log
     with _global_rng(phase.rng_state), _suppress_tinyda_output():
         result = sample_adaptive_active_chain(
@@ -585,7 +589,7 @@ def _advance_adaptive_phase(
             n_coarse_evals=remaining,
             initial_parameters=phase.theta_current,
             chain_key="chain_coarse_0",
-            config=ChunkedMCMCConfig(chain_key="chain_coarse_0", chunk_size=100),
+            config=ChunkedMCMCConfig(chain_key="chain_coarse_0", chunk_size=chunk_size),
             stop_check=stop_check,
         )
         phase.rng_state = np.random.get_state()
@@ -593,6 +597,7 @@ def _advance_adaptive_phase(
     phase.used_hf.append(np.asarray(result.chain.extras.used_hf, dtype=bool))
     phase.theta_current = result.chain.samples[-1]
     phase.coarse_evals_used += int(result.metadata["coarse_evals_used"])
+    phase.n_hf += cast(PODGPSurrogate, phase.model.lf_model).gp.n_train - n_trained
     return phase
 
 
@@ -606,7 +611,7 @@ def _finish_adaptive_phase(
         "n_adapt_samples": int(chain.n_steps),
         "adapt_coarse_evals_used": phase.coarse_evals_used,
         "converged_adaptive": converged,
-        "n_hf": int(sum(np.sum(flags) for flags in phase.used_hf)),
+        "n_hf": phase.n_hf,
         "subsampling_rate": frozen_rate,
     }
     frozen_model = phase.model.freeze()

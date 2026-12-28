@@ -11,7 +11,7 @@ FEniCSx/DOLFINx + PETSc + MPI + Gmsh environment.
 The Navier–Stokes example uses the FEniCS/DOLFINx ecosystem and a standard MPI toolchain.
 These are typically installed via **conda-forge** (not reliably via `pip`):
 
-- `fenics-dolfinx=0.9.0` (conda-forge, version=0.10 does not work)
+- `fenics-dolfinx=0.7.3` (conda-forge)
 - `mpich` (conda-forge)
 - `gmsh=4.15.0`
 - `python-gmsh=4.15.0`
@@ -20,7 +20,7 @@ These are typically installed via **conda-forge** (not reliably via `pip`):
 A representative conda installation (adjust to your environment):
 
 ```bash
-conda install -c conda-forge fenics-dolfinx=0.9.0 mpich gmsh=4.15.0 python-gmsh=4.15.0 pyvista
+conda install -c conda-forge fenics-dolfinx=0.7.3 mpich gmsh=4.15.0 python-gmsh=4.15.0 pyvista
 ```
 
 ## Where to find the code

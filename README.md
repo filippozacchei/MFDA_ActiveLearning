@@ -88,6 +88,30 @@ python examples/toy_problem/run_forward_toy.py
 
 ---
 
+## The two studies of the paper
+
+`examples/run_part.sh <ode|ns|lv> <part> [problem ...]` runs one part for one case:
+
+| Part | What it runs |
+|---|---|
+| 1 | HF-only reference, needed by parts 2 and 3 |
+| 2 | training study: surrogate error against the number of HF solves |
+| 3 | sampling study: HF solves until the chains have converged |
+| 4 | figures and table |
+
+```bash
+cd examples
+./run_part.sh ode 1            # problems 0 to 9
+./run_part.sh ode 3 0 1 2      # problems 0, 1 and 2 only
+JOBS=5 ./run_part.sh ns 1 0    # one problem, five processes
+```
+
+All settings are in `examples/study_common.py` and are the same for every case. Each problem has its
+own results file, so different problems can run as separate jobs. Finished work is skipped when a
+part is started again. `ns` and `lv` need the environment in `examples/navier_stokes/environment.yml`.
+
+---
+
 ## Optional dependencies
 
 ### Testing
@@ -115,7 +139,7 @@ mkdocs serve
 The Navier–Stokes example uses the FEniCS/DOLFINx ecosystem and a standard MPI toolchain.
 These are typically installed via **conda-forge** (not reliably via `pip`):
 
-- `fenics-dolfinx=0.9.0` (conda-forge)
+- `fenics-dolfinx=0.7.3` (conda-forge)
 - `mpich` (conda-forge)
 - `gmsh=4.15.0`
 - `python-gmsh=4.15.0`
@@ -124,7 +148,7 @@ These are typically installed via **conda-forge** (not reliably via `pip`):
 A representative conda installation (adjust to your environment):
 
 ```bash
-conda install -c conda-forge fenics-dolfinx=0.9.0 mpich gmsh=4.15.0 python-gmsh=4.15.0 pyvista
+conda install -c conda-forge fenics-dolfinx=0.7.3 mpich gmsh=4.15.0 python-gmsh=4.15.0 pyvista
 ```
 
 ---

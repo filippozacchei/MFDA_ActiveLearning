@@ -66,7 +66,7 @@ python -m pip install -e ".[test]"
 python -m pytest -q
 ```
 
-Navier–Stokes scripts additionally require a conda-forge environment with `fenics-dolfinx=0.9.0`,
+Navier–Stokes scripts additionally require a conda-forge environment with `fenics-dolfinx=0.7.3`,
 `mpich`, `gmsh=4.15.0`, `python-gmsh=4.15.0`, and `pyvista`.
 
 ---

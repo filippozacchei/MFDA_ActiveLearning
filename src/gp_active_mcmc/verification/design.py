@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -57,12 +58,19 @@ class OnlineLearningConfig:
     # surrogates and proposals stay separate. For M chains R-hat is about sqrt(1 + M / ESS), so 1.1 with
     # 4 chains means roughly 20 effective samples. None: each chain stops on its own checks.
     adapt_rhat: float | None = None
+    # If set (needs `adapt_rhat`), the chains train one common surrogate: every `share_every`
+    # surrogate steps, the HF points of all chains join it and every chain continues from a copy.
+    # It is refitted every `pod_refit_every` points, without the `pod_refit_max` limit. Proposals
+    # stay separate. None: one surrogate per chain.
+    share_every: int | None = None
 
     def __post_init__(self) -> None:
         if self.patience <= 0:
             raise ValueError("patience must be positive.")
         if self.adapt_rhat is not None and self.adapt_rhat <= 1.0:
             raise ValueError("adapt_rhat must be greater than 1.")
+        if self.share_every is not None and (self.share_every <= 0 or self.adapt_rhat is None):
+            raise ValueError("share_every must be positive and needs adapt_rhat.")
         if self.tau is not None and self.tau <= 0:
             raise ValueError("tau must be positive.")
 
@@ -177,7 +185,9 @@ def _surrogate_for_online_learning(
     applying `config`'s refit/rank settings to the copy's matching fields."""
     lf = copy.deepcopy(surrogate)
     lf.pod_refit_every = config.pod_refit_every
-    lf.pod_refit_max = config.pod_refit_max
+    # The common surrogate gathers the points of all chains, so a limit meant for one chain would
+    # freeze its modes too early. Refits cost no HF solves.
+    lf.pod_refit_max = None if config.share_every is not None else config.pod_refit_max
     lf.rank_energy_threshold = config.rank_energy_threshold
     lf.rank_max = config.rank_max
     lf.pod_error_tol = _pod_error_tol(sigma_obs, config.tau)
@@ -201,6 +211,9 @@ def active_learning_offline_design(
     pod_refit_every: int | None = None,
     pod_refit_max: int | None = None,
     tau: float | None = None,
+    weight_by_prior: bool = False,
+    stop_at_limit: bool = True,
+    callback: Callable[[PODGPSurrogate], None] | None = None,
 ) -> PODGPSurrogate:
     """Greedy max-predictive-variance acquisition, purely offline (no MCMC path).
 
@@ -216,7 +229,10 @@ def active_learning_offline_design(
 
     Stops when the predicted RMSE is within the limit at every validation point. The limit
     is `_target_rmse` with `tau` (the one the online path uses), `gamma_threshold` without.
-    `max_total_budget` is only a safety cap.
+    `max_total_budget` is only a safety cap. `weight_by_prior` multiplies the acquired variance
+    by the prior density: without it, an unbounded prior sends most points to its tails.
+    `stop_at_limit=False` always spends the whole budget. `callback` sees the surrogate after
+    the seed design and after every batch.
     """
     val_grid = np.asarray(problem.prior.rvs(size=n_validation, random_state=rng), dtype=float)
 
@@ -237,9 +253,10 @@ def active_learning_offline_design(
     )
 
     n_current = seed_X.shape[0]
+    if callback is not None:
+        callback(surrogate)
     while n_current < max_total_budget:
-        _val_mean, val_var = surrogate.predict(val_grid)
-        if float(np.max(val_var.mean(axis=1))) <= limit**2:
+        if stop_at_limit and float(np.max(surrogate.predict(val_grid)[1].mean(axis=1))) <= limit**2:
             break
 
         b = min(batch_size, max_total_budget - n_current)
@@ -247,6 +264,8 @@ def active_learning_offline_design(
             pool = np.asarray(problem.prior.rvs(size=candidate_pool_size, random_state=rng), dtype=float)
             _mean, var = surrogate.predict(pool)
             score = var.mean(axis=1)
+            if weight_by_prior:
+                score = score * np.exp(np.asarray(problem.prior.logpdf(pool), dtype=float))
             theta_new = pool[int(np.argmax(score))]
             y_new = problem.hf_forward(theta_new)
             # Updating immediately (rather than after the whole batch, as the old
@@ -256,5 +275,7 @@ def active_learning_offline_design(
             surrogate.update(theta_new, y_new)
 
         n_current += b
+        if callback is not None:
+            callback(surrogate)
 
     return surrogate

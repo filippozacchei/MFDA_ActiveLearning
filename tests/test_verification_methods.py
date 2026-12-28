@@ -236,7 +236,7 @@ def test_adapt_rhat_ends_all_adaptive_phases_together(n_jobs: int) -> None:
     for (_s, _m, chain), (_state, meta, longer) in zip(alone, together, strict=True):
         assert longer.n_steps >= chain.n_steps
         np.testing.assert_array_equal(longer.samples[: chain.n_steps], chain.samples)  # rounds do not alter the chain
-        assert meta["n_hf"] == int(np.sum(longer.extras.used_hf))
+        assert meta["n_hf"] == _state.model.lf_model.gp.n_train - 8  # every solve is learned
 
     # A threshold that cannot be met: the budget ends the phase, and that is reported.
     impossible = adapted(OnlineLearningConfig(adapt_rhat=1.0 + 1e-12), budget=1_000)
@@ -245,3 +245,28 @@ def test_adapt_rhat_ends_all_adaptive_phases_together(n_jobs: int) -> None:
 
     with pytest.raises(ValueError, match="adapt_rhat"):
         OnlineLearningConfig(adapt_rhat=1.0)
+
+
+@_IGNORE_SUBSAMPLING_RATE_DEPRECATION
+@pytest.mark.parametrize("n_jobs", [1, 2])
+def test_share_every_trains_one_common_surrogate(n_jobs: int) -> None:
+    problem = _make_problem()
+    surrogate, X, _Y = build_initial_surrogate(problem, np.random.default_rng(0), n_init=8, kernel="rbf")
+    starts = np.asarray([problem.prior.rvs(random_state=np.random.default_rng(i)) for i in range(3)], dtype=float)
+    phases = _init_adaptive_stm_production_states_independent(
+        problem, surrogate=surrogate, gamma_threshold=0.005, max_adapt_coarse_evals=5_000, seed_base=0,
+        n_chains=3, theta0=starts, online_learning=OnlineLearningConfig(adapt_rhat=1.1, share_every=50, pod_refit_every=5, pod_refit_max=1),
+        max_subchain=5, n_jobs=n_jobs, parallel_backend=None,
+    )
+    assert all(meta["converged_adaptive"] for _state, meta, _chain in phases)
+    histories = [state.model.lf_model.X_history for state, _meta, _chain in phases]
+    for other in histories[1:]:
+        np.testing.assert_array_equal(histories[0], other)
+    np.testing.assert_array_equal(histories[0][: len(X)], X)
+    assert len(histories[0]) == len(X) + sum(meta["n_hf"] for _state, meta, _chain in phases)  # every solve, once
+    assert surrogate.gp.n_train == len(X)  # the shared seed surrogate is untouched
+    assert len({id(state.model.lf_model) for state, _meta, _chain in phases}) == 3
+    assert phases[0][0].model.lf_model._pod_refit_count == (len(histories[0]) - len(X)) // 5  # no refit limit
+
+    with pytest.raises(ValueError, match="share_every"):
+        OnlineLearningConfig(share_every=50)

@@ -9,7 +9,11 @@ from scipy.stats import multivariate_normal
 
 from gp_active_mcmc.verification.design import build_initial_surrogate
 from gp_active_mcmc.verification.harness import _chain_starts, run_convergence_driven_comparison
-from gp_active_mcmc.verification.methods import _init_hf_only_state
+from gp_active_mcmc.verification.methods import (
+    _advance_adaptive_phase,
+    _begin_adaptive_phase,
+    _init_hf_only_state,
+)
 from gp_active_mcmc.verification.rounds import ConvergenceConfig, run_until_rhat_converged
 
 _T = np.linspace(0.0, 1.0, 15)
@@ -160,7 +164,7 @@ def test_comparison_is_reproducible_and_independent_of_n_jobs() -> None:
 
     # HF solves of the adaptive phase are part of the total.
     pooled = results["adaptive_stm"]["pooled"]
-    adapt = [int(np.sum(c.extras.used_hf)) for c in first["adaptive_stm_adapt"]]
+    adapt = [meta["n_hf"] for meta in results["adaptive_stm"]["adapt_metas"]]
     assert min(adapt) > 0 and pooled["n_adapt_hf"] == adapt
     assert pooled["n_hf_calls"] == 8 + sum(adapt) + pooled["n_hf_calls_online"]
 
@@ -169,10 +173,37 @@ def test_comparison_is_reproducible_and_independent_of_n_jobs() -> None:
 @_IGNORE_SUBSAMPLING_RATE_DEPRECATION
 def test_shared_adaptive_phase_counts_hf_once_and_gives_different_chains() -> None:
     results, chains = _small_comparison(1, methods=("adaptive_stm",), shared_adaptive_stm_phase=True)
-    adapt = int(np.sum(chains["adaptive_stm_adapt"][0].extras.used_hf))
+    adapt = results["adaptive_stm"]["adapt_metas"][0]["n_hf"]
     assert results["adaptive_stm"]["pooled"]["n_adapt_hf"] == [adapt, 0]
     a, b = chains["adaptive_stm"]
     assert not np.array_equal(a.samples, b.samples)
+
+
+@_IGNORE_SUBSAMPLING_RATE_DEPRECATION
+def test_adaptive_phase_counts_every_solver_call_once() -> None:
+    problem = _make_problem()
+    surrogate, _X, _Y = build_initial_surrogate(problem, np.random.default_rng(5), n_init=8, kernel="rbf")
+    calls: list[np.ndarray] = []
+
+    def counted(theta: np.ndarray) -> np.ndarray:
+        calls.append(np.array(theta))
+        return _hf_forward(theta)
+
+    problem.hf_forward = counted
+    phase = _begin_adaptive_phase(problem, surrogate=surrogate, gamma_threshold=0.01, seed=1, max_subchain=5)
+    for budget in (20, 40, 60):  # stopping and resuming must not lose or repeat a solve
+        phase = _advance_adaptive_phase(phase, max_coarse_evals=budget, stop_check=lambda: False, chunk_size=10)
+    assert phase.n_hf == len(calls) > 0
+
+
+@_IGNORE_SUBSAMPLING_RATE_DEPRECATION
+def test_subchains_can_be_longer_than_a_chunk() -> None:
+    problem = _make_problem()
+    surrogate, _X, _Y = build_initial_surrogate(problem, np.random.default_rng(5), n_init=8, kernel="rbf")
+    phase = _begin_adaptive_phase(problem, surrogate=surrogate, gamma_threshold=1e6, seed=1, max_subchain=250)
+    phase.hook.state.subchain_length = 250
+    phase = _advance_adaptive_phase(phase, max_coarse_evals=1_000, stop_check=lambda: True, chunk_size=100)
+    assert phase.coarse_evals_used == 250 and phase.n_hf <= 2  # one whole subchain, not cut at 100 steps
 
 
 def test_chain_starts_differ_by_default_and_accept_explicit_points() -> None:
