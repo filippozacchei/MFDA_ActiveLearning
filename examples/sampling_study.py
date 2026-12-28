@@ -1,10 +1,12 @@
 """Sampling study: how many HF solves does each method need until its chains have converged?
 
 - `ours`: the common surrogate is trained by the chains, stops by its own rule and is then frozen;
-- `lhs_N`: a surrogate trained on a Latin hypercube of N points over the prior.
+- `lhs_N`: a surrogate trained on a Latin hypercube of N points over the prior;
+- `riccius`: the chains sample the surrogate itself and train it online: the HF model is called only
+  where the surrogate is uncertain, and nothing corrects the posterior (Riccius et al., 2026).
 
-Sampling is the same for both: frozen surrogate, HF correction after every subchain, the same
-random starts and the same convergence test. All solves count, training included.
+`ours` and `lhs_N` sample alike: frozen surrogate, HF correction after every subchain. All methods
+have the same random starts and the same convergence test, and all solves count, training included.
 
     python sampling_study.py --case toy_problem --seeds 0 1 2 --n-jobs 5
     python plot_studies.py --case toy_problem
@@ -21,6 +23,7 @@ from typing import Any
 
 import numpy as np
 from study_common import (
+    LEARNING,
     MAX_SAMPLING,
     MAX_SUBCHAIN,
     MIN_ESS,
@@ -40,16 +43,32 @@ from study_common import (
     train_ours,
 )
 
-from gp_active_mcmc.verification.methods import _SEED_OFFSETS, _init_pretrained_production_states
+from gp_active_mcmc.surrogates import PODGPSurrogate
+from gp_active_mcmc.verification.harness import _share_points
+from gp_active_mcmc.verification.methods import (
+    _SEED_OFFSETS,
+    _init_adaptive_surrogate_mcmc_state,
+    _init_pretrained_production_states,
+)
 from gp_active_mcmc.verification.metrics import gaussian_wasserstein2
 from gp_active_mcmc.verification.rounds import ConvergenceConfig, run_until_rhat_converged
 
 LHS_SIZES = (50, 100, 200, 400)
-METHODS = ("ours", *(f"lhs_{n}" for n in LHS_SIZES))
+METHODS = ("ours", "riccius", *(f"lhs_{n}" for n in LHS_SIZES))
+
+
+def sharing(common: PODGPSurrogate) -> Any:
+    """After every round, trains `common` on the new points of all chains and gives each chain a
+    copy, as in the training of `ours`."""
+    def share(states: list[Any], hf_evals: list[int]) -> tuple[list[Any], list[int]]:
+        if any(len(s.model.lf_model.X_history) > len(common.X_history) for s in states):
+            _share_points(states, common)
+        return states, hf_evals
+    return share
 
 
 def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jobs: int) -> dict[str, Any]:
-    m, t0 = load_case(case), time.time()
+    m, t0, share, common = load_case(case), time.time(), None, None
     problem = m.build_problem(problem_seed=seed)
     with open(os.devnull, "w") as null, contextlib.redirect_stdout(null):
         if method == "ours":
@@ -61,6 +80,18 @@ def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jo
                 "trained_to_limit": bool(metas[0]["converged_adaptive"]), "training_rhat": metas[0]["adapt_rhat"],
                 "training_steps": [meta["adapt_coarse_evals_used"] for meta in metas],
             }
+        elif method == "riccius":
+            surrogate, X, _ = initial_design(m, problem, seed)
+            hf_training, training = len(X), {}
+            states = [
+                _init_adaptive_surrogate_mcmc_state(
+                    problem, surrogate=surrogate, gamma_threshold=m.GAMMA_THRESHOLD, theta0=start,
+                    seed=seed * SEED_STRIDE + _SEED_OFFSETS["adaptive_surrogate_mcmc"] + i, online_learning=LEARNING,
+                )
+                for i, start in enumerate(chain_starts(problem, seed))
+            ]
+            common = states[0].model.lf_model.copy()
+            share = sharing(common)
         else:
             hf_training, training = int(method.removeprefix("lhs_")), {}
             X = latin_hypercube(problem.prior, hf_training, np.random.default_rng([seed, hf_training, 0]))
@@ -75,14 +106,20 @@ def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jo
                 chunk_size=MAX_SUBCHAIN, max_total_coarse_evals=MAX_SAMPLING, rhat_threshold=RHAT, min_ess=MIN_ESS,
                 burn_in_fraction=0.1, n_jobs=n_jobs,
             ),
+            post_round_hook=share,
         )
     samples = np.concatenate([c.samples[run["burn_in"] or 0:] for c in run["chains"]])
     mean, cov = samples.mean(0), np.cov(samples.T)
-    # Error of each frozen surrogate on points of the HF-only posterior.
+    # Error of each final surrogate on points of the HF-only posterior.
     test = np.random.default_rng(seed).multivariate_normal(*posterior, size=n_test)
     test = [x for x in test if np.isfinite(problem.prior.logpdf(x))]
     y_hf = solve_all(problem, test, n_jobs)
-    hf_sampling = sum(int(np.sum(c.extras.used_hf)) for c in run["chains"])
+    if common is None:
+        hf_sampling = sum(int(np.sum(c.extras.used_hf)) for c in run["chains"])
+        models = [s.model for s in states]
+    else:  # every HF solve became a training point
+        hf_sampling = len(common.X_history) - hf_training
+        models = [s.model.freeze() for s in run["final_states"]]
     return {
         "seed": seed, "method": method, "converged": bool(run["converged"]),
         "hf_training": hf_training, "hf_sampling": hf_sampling, "hf_total": hf_training + hf_sampling,
@@ -90,9 +127,9 @@ def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jo
         "ess_min": float(min((run["ess_bulk"] or {"none": 0.0}).values())),
         "acceptance": [float(np.mean(np.any(np.diff(c.samples, axis=0) != 0, axis=1))) for c in run["chains"]],
         "loglike_error_sd": [
-            float(np.std([loglike_error(problem, y, s.model.coarse(x)) for x, y in zip(test, y_hf, strict=True)])) for s in states
+            float(np.std([loglike_error(problem, y, model.coarse(x)) for x, y in zip(test, y_hf, strict=True)])) for model in models
         ],
-        "pod_rank": int(states[0].model.lf_model.pod.rank),
+        "pod_rank": int(models[0].lf_model.pod.rank),
         "w2_to_hf_only": float(gaussian_wasserstein2(mean, cov, *posterior)),
         "posterior_mean": mean.tolist(), "posterior_cov": cov.tolist(), "wall_s": time.time() - t0,
     }
