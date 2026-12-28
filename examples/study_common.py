@@ -33,7 +33,7 @@ from gp_active_mcmc.verification.harness import (
 CASES = {"toy_problem": "msd_methods", "navier_stokes": "ns_methods", "left_ventricle": "lv_methods"}
 
 TAU = 0.5  # tolerated surrogate error in the log-likelihood
-N_INIT = 25  # initial solves, drawn from the prior
+N_INIT = 10  # initial solves, drawn from the prior
 MAX_SUBCHAIN = 100  # most surrogate steps between two HF solves, in training and in sampling
 SHARE_EVERY = 100  # surrogate steps between two exchanges of training points
 POD_REFIT_EVERY = 25  # new solves between two refits of the POD and the GP
