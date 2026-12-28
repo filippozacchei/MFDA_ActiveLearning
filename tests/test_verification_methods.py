@@ -11,7 +11,10 @@ from scipy.stats import multivariate_normal
 from gp_active_mcmc.inference import AdaptiveSubchainControl
 from gp_active_mcmc.verification import methods
 from gp_active_mcmc.verification.design import OnlineLearningConfig, build_initial_surrogate
-from gp_active_mcmc.verification.harness import _init_adaptive_stm_production_states_independent
+from gp_active_mcmc.verification.harness import (
+    _init_adaptive_stm_production_states_independent,
+    run_convergence_driven_comparison,
+)
 from gp_active_mcmc.verification.methods import (
     _SEED_OFFSETS,
     _init_adaptive_stm_production_state,
@@ -20,6 +23,7 @@ from gp_active_mcmc.verification.methods import (
     run_pretrained,
     run_training_cost_comparison,
 )
+from gp_active_mcmc.verification.rounds import ConvergenceConfig
 
 _T = np.linspace(0.0, 1.0, 15)
 
@@ -192,6 +196,24 @@ def test_patience_is_the_number_of_checks_that_end_adaptation() -> None:
 
     with pytest.raises(ValueError, match="patience"):
         OnlineLearningConfig(patience=0)
+
+
+@_IGNORE_SUBSAMPLING_RATE_DEPRECATION
+def test_pretrained_is_shared_frozen_and_hf_corrected() -> None:
+    problem = _make_problem()
+    surrogate, X, _Y = build_initial_surrogate(problem, np.random.default_rng(0), n_init=8, kernel="rbf")
+    results, chains, surrogates = run_convergence_driven_comparison(
+        problem, seed_X=X, seed_surrogate=surrogate, n_chains=2, gamma_threshold=1e-9, max_adapt_coarse_evals=50,
+        convergence=ConvergenceConfig(chunk_size=200, max_total_coarse_evals=400), methods=("pretrained",),
+        max_subchain=5, pretrained_budget=12,
+    )
+    (trained,) = surrogates["pretrained"]
+    assert trained.gp.n_train == 12  # the unreachable threshold leaves the budget in charge
+    assert surrogate.gp.n_train == 8  # the shared seed surrogate is untouched
+    solves = [int(np.sum(c.extras.used_hf)) for c in chains["pretrained"]]
+    assert solves == [1 + 400 // 5] * 2  # the start, then one HF solve per subchain
+    pooled = results["pretrained"]["pooled"]
+    assert pooled["n_hf_calls"] == 12 + sum(solves)  # training is paid once, not once per chain
 
 
 @_IGNORE_SUBSAMPLING_RATE_DEPRECATION

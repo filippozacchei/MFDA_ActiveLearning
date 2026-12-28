@@ -194,7 +194,7 @@ def active_learning_offline_design(
     rng: np.random.Generator,
     candidate_pool_size: int = 500,
     batch_size: int = 25,
-    max_total_budget: int = 600,
+    max_total_budget: int = 10_000,
     n_validation: int = 10000,
     rank_energy_threshold: float = 0.999,
     rank_max: int | None = None,
@@ -213,9 +213,14 @@ def active_learning_offline_design(
     values explicitly (as `run_training_cost_comparison` does) to make the offline
     design's refit cadence actually match what the online adaptive phase uses for the
     same comparison, rather than merely being *capable* of matching it.
+
+    Stops when the predicted RMSE is within the limit at every validation point. The limit
+    is `_target_rmse` with `tau` (the one the online path uses), `gamma_threshold` without.
+    `max_total_budget` is only a safety cap.
     """
     val_grid = np.asarray(problem.prior.rvs(size=n_validation, random_state=rng), dtype=float)
 
+    limit = gamma_threshold if tau is None else _target_rmse(problem, tau)
     error_tol = _pod_error_tol(problem.sigma_obs, tau)
     pod_rank = _adaptive_pod_rank(
         seed_Y, n_current=seed_X.shape[0], energy_threshold=rank_energy_threshold, r_max_cap=rank_max,
@@ -234,7 +239,7 @@ def active_learning_offline_design(
     n_current = seed_X.shape[0]
     while n_current < max_total_budget:
         _val_mean, val_var = surrogate.predict(val_grid)
-        if float(np.max(val_var.mean(axis=1))) <= gamma_threshold**2:
+        if float(np.max(val_var.mean(axis=1))) <= limit**2:
             break
 
         b = min(batch_size, max_total_budget - n_current)

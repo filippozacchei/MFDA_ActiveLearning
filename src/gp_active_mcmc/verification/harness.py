@@ -28,7 +28,9 @@ from gp_active_mcmc.verification.methods import (
     _init_adaptive_stm_production_state_from_frozen,
     _init_adaptive_surrogate_mcmc_state,
     _init_hf_only_state,
+    _init_pretrained_production_states,
     _make_adaptive_surrogate_mcmc_sync_hook,
+    _train_pretrained_surrogate,
 )
 from gp_active_mcmc.verification.metrics import multichain_diagnostics, pooled_summarize
 from gp_active_mcmc.verification.problem import Problem
@@ -352,6 +354,7 @@ def run_convergence_driven_comparison(
     hf_only_reference: tuple[dict[str, Any], list[MCMCChain]] | None = None,
     sync_adaptive_surrogate_mcmc: bool = False,
     shared_adaptive_stm_phase: bool = False,
+    pretrained_budget: int = 10_000,
 ) -> tuple[dict[str, Any], dict[str, list[MCMCChain]], dict[str, list[PODGPSurrogate]]]:
     """Runs each method to R-hat/ESS convergence (or `convergence.max_total_coarse_evals`).
 
@@ -388,6 +391,11 @@ def run_convergence_driven_comparison(
     chains started from bit-identical surrogate weights trained on a single chain's
     worth of exploration -- so it's kept opt-in too, for symmetry with
     `sync_adaptive_surrogate_mcmc`.
+
+    Adding `"pretrained"` to `methods` runs a surrogate trained offline over the prior,
+    with at most `pretrained_budget` HF solves (seed design included), then frozen and
+    shared by all chains. Its chains get the same HF correction, proposal and starts as
+    `adaptive_stm`'s production phase, with subchains of length `max_subchain`.
     """
     n_init = int(seed_X.shape[0])
     param_names = problem.param_names
@@ -433,6 +441,35 @@ def run_convergence_driven_comparison(
         chains_by_method["adaptive_surrogate_mcmc"] = asm_chains
         surrogates_by_method["adaptive_surrogate_mcmc"] = _state_surrogates(asm_final_states)
         results["adaptive_surrogate_mcmc"] = asm_run
+
+    if "pretrained" in methods:
+        if seed_surrogate.Y_history is None:
+            raise ValueError("pretrained needs the seed design's outputs in seed_surrogate.Y_history.")
+        pretrained, n_pretrained_hf = _train_pretrained_surrogate(
+            problem, seed_X=seed_X, seed_Y=seed_surrogate.Y_history, gamma_threshold=gamma_threshold,
+            kernel=seed_surrogate.gp.kernel, seed=seed_base + _SEED_OFFSETS["training_cost_offline"],
+            rank_energy_threshold=online_learning.rank_energy_threshold, rank_max=online_learning.rank_max,
+            tau=online_learning.tau, pod_refit_every=online_learning.pod_refit_every,
+            pod_refit_max=None,  # refits cost no HF solves; a limit leaves large designs badly tuned
+            max_total_budget=pretrained_budget,
+        )
+        pretrained_states = _init_pretrained_production_states(
+            problem, surrogate=pretrained, theta0=starts, seed_base=seed_base + _SEED_OFFSETS["pretrained"],
+            subsampling_rate=max_subchain,
+        )
+        print(f"--- pretrained: {n_pretrained_hf} HF solves offline, starting {n_chains} production chains ---")
+        pre_run = _run_monitored_replicates(
+            [_make_state_init(s) for s in pretrained_states], label="pretrained", config=convergence,
+            param_names=param_names,
+        )
+        pre_chains, _ = _take_monitored_outputs(pre_run)
+        _attach_pooled_summary(
+            pre_run, pre_chains, problem, n_offline_hf=n_pretrained_hf, reference=hf_reference,
+            n_coarse_eval_units=pre_run["coarse_evals_per_chain"],
+        )
+        chains_by_method["pretrained"] = pre_chains
+        surrogates_by_method["pretrained"] = [pretrained]
+        results["pretrained"] = pre_run
 
     if "adaptive_stm" not in methods:
         return results, chains_by_method, surrogates_by_method

@@ -158,6 +158,7 @@ _SEED_OFFSETS: dict[str, int] = {
     "adaptive_stm": 400,
     "training_cost_offline": 500,
     "training_cost_online": 600,
+    "pretrained": 700,
 }
 
 
@@ -399,6 +400,7 @@ def _train_pretrained_surrogate(
     pod_refit_every: int | None = None,
     pod_refit_max: int | None = None,
     tau: float | None = None,
+    max_total_budget: int = 10_000,
 ) -> tuple[PODGPSurrogate, int]:
     """Trains `pretrained`'s offline design once -- a fixed upfront cost shared by
     every replicate, not part of the monitored round loop. `pod_refit_every`/
@@ -411,10 +413,24 @@ def _train_pretrained_surrogate(
     surrogate = active_learning_offline_design(
         problem, seed_X, seed_Y, gamma_threshold=gamma_threshold, kernel=kernel, rng=rng,
         rank_energy_threshold=rank_energy_threshold, rank_max=rank_max, tau=tau,
-        pod_refit_every=pod_refit_every, pod_refit_max=pod_refit_max,
+        pod_refit_every=pod_refit_every, pod_refit_max=pod_refit_max, max_total_budget=max_total_budget,
     )
     n_hf_spent = surrogate.gp.n_train
     return surrogate, n_hf_spent
+
+
+def _init_pretrained_production_states(
+    problem: Problem, *, surrogate: PODGPSurrogate, theta0: FloatArray, seed_base: int, subsampling_rate: int
+) -> list[_ChunkState]:
+    """One HF-corrected production chain per row of `theta0`, all on the same frozen
+    `surrogate`: `adaptive_stm`'s production phase, without its adaptive phase."""
+    model = ActiveMCMCModel(lf_model=surrogate, hf_model=problem.hf_forward, gamma_threshold=0.0, frozen=True)
+    return [
+        _init_adaptive_stm_production_state_from_frozen(
+            problem, frozen_model=model, frozen_rate=subsampling_rate, theta0=start, seed=seed_base + i
+        )
+        for i, start in enumerate(theta0)
+    ]
 
 
 def _make_adaptive_surrogate_mcmc_sync_hook(

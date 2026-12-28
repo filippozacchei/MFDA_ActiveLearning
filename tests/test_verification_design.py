@@ -83,6 +83,22 @@ def test_active_learning_offline_design_stops_on_gamma_threshold() -> None:
     assert surrogate.gp.n_train == 10  # criterion trivially satisfied immediately, no extra points acquired
 
 
+def test_active_learning_offline_design_uses_the_tau_limit_when_given() -> None:
+    problem = _make_problem()
+    rng = np.random.default_rng(4)
+    seed_X = np.asarray([problem.prior.rvs(random_state=rng) for _ in range(10)], dtype=float)
+    seed_Y = np.asarray([problem.hf_forward(x) for x in seed_X], dtype=float)
+
+    def n_train(gamma_threshold: float, tau: float) -> int:
+        return active_learning_offline_design(
+            problem, seed_X, seed_Y, gamma_threshold=gamma_threshold, tau=tau, kernel="rbf",
+            rng=np.random.default_rng(5), batch_size=5, max_total_budget=15,
+        ).gp.n_train
+
+    assert n_train(gamma_threshold=1e-12, tau=1e9) == 10  # loose tau: stops at once despite gamma_threshold
+    assert n_train(gamma_threshold=1e6, tau=1e-9) == 15  # strict tau: runs to the cap despite gamma_threshold
+
+
 def test_active_learning_offline_design_respects_max_total_budget() -> None:
     problem = _make_problem()
     rng = np.random.default_rng(5)
