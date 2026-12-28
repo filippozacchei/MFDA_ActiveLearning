@@ -166,3 +166,4 @@ class AdaptiveMetropolisShared(tda.AdaptiveMetropolis):  # type: ignore[misc]
             self._recent_accepted.append(bool(accepted[-1]))
             kwargs = dict(kwargs, accepted=list(self._recent_accepted))
         super().adapt(**kwargs)
+        self.scaling = max(self.scaling, 0.05)  # type: ignore[has-type]  # floor: verified fix for permanent scaling-collapse traps
