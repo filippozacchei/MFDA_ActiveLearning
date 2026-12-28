@@ -10,6 +10,8 @@
 #   conda env create -f examples/navier_stokes/environment.yml
 #   conda activate gp-mcmc-ns
 #   pip install -e .            # from the repo root: installs gp_active_mcmc itself
+#   pip install arviz==0.23.4   # tinyDA brings an older one that fails with recent matplotlib;
+#                               # pip's warning about tinyDA can be ignored
 #
 # Then run examples/navier_stokes/*.py with this environment active (or point your
 # IDE's Python interpreter at it just for files under examples/navier_stokes/).

@@ -12,13 +12,17 @@ from typing import Any
 import joblib
 import numpy as np
 import tinyDA as tda
-from joblib.externals import cloudpickle  # type: ignore[import-untyped]
 from numpy.typing import NDArray
 
 from gp_active_mcmc.inference import MCMCChain, sample_active_chain
 from gp_active_mcmc.utils.mcmc import extract_samples
 from gp_active_mcmc.verification.methods import _ChunkState, _global_rng, _suppress_tinyda_output
 from gp_active_mcmc.verification.metrics import find_burn_in_via_rhat
+
+try:
+    from joblib.externals import cloudpickle  # type: ignore[import-untyped]
+except ImportError:  # conda's joblib does not bundle it, but installs it as a package
+    import cloudpickle  # type: ignore[import-not-found,import-untyped,no-redef,unused-ignore]
 
 __all__ = ["ConvergenceConfig", "run_until_rhat_converged"]
 
