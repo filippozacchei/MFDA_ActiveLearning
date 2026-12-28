@@ -19,14 +19,18 @@ from gp_active_mcmc.utils.rng import set_seed
 from gp_active_mcmc.verification.design import DEFAULT_ONLINE_LEARNING, OnlineLearningConfig
 from gp_active_mcmc.verification.methods import (
     _SEED_OFFSETS,
+    _AdaptivePhase,
+    _advance_adaptive_phase,
+    _begin_adaptive_phase,
     _ChunkState,
+    _finish_adaptive_phase,
     _init_adaptive_stm_production_state,
     _init_adaptive_stm_production_state_from_frozen,
     _init_adaptive_surrogate_mcmc_state,
     _init_hf_only_state,
     _make_adaptive_surrogate_mcmc_sync_hook,
 )
-from gp_active_mcmc.verification.metrics import pooled_summarize
+from gp_active_mcmc.verification.metrics import multichain_diagnostics, pooled_summarize
 from gp_active_mcmc.verification.problem import Problem
 from gp_active_mcmc.verification.rounds import ConvergenceConfig, run_until_rhat_converged
 
@@ -231,6 +235,50 @@ def run_hf_only_reference(
     return hf_run, hf_chains
 
 
+# Coarse evaluations each chain advances between two R-hat tests (a multiple of the 100-step chunk).
+_ADAPT_ROUND = 500
+
+
+def _adapt_one_round(phase: _AdaptivePhase, max_coarse_evals: int) -> _AdaptivePhase:
+    chunks = iter(range(1, _ADAPT_ROUND // 100 + 1))
+    return _advance_adaptive_phase(
+        phase, max_coarse_evals=max_coarse_evals, stop_check=lambda: next(chunks) == _ADAPT_ROUND // 100
+    )
+
+
+def _second_half_rhat(phases: list[_AdaptivePhase], param_names: tuple[str, ...]) -> float:
+    """Largest R-hat over the parameters, on the second half of every chain's samples."""
+    samples = [np.vstack(p.samples) for p in phases]
+    halves = [MCMCChain.from_arrays(samples=s[len(s) // 2 :]) for s in samples]
+    rhat = multichain_diagnostics(halves, burn_in=0, param_names=param_names)["rhat"]
+    return float(np.max(list(rhat.values())))  # nan if any is nan, which never passes
+
+
+def _adapt_until_chains_agree(
+    parallel: Any, phases: list[_AdaptivePhase], *, problem: Problem, max_coarse_evals: int, rhat_threshold: float
+) -> list[tuple[_ChunkState, dict[str, Any], MCMCChain]]:
+    """Advances all adaptive phases in rounds and ends them together, once every surrogate
+    passes its own checks and R-hat across the chains is at most `rhat_threshold`. Chains
+    exchange nothing but samples, and only for this test."""
+    while True:
+        phases = parallel(joblib.delayed(_adapt_one_round)(p, max_coarse_evals) for p in phases)
+        rhat = _second_half_rhat(phases, problem.param_names)
+        accurate = [bool(p.hook.has_converged()) for p in phases]
+        done = all(accurate) and rhat <= rhat_threshold
+        steps = min(p.coarse_evals_used for p in phases)
+        print(
+            f"  [adaptive_stm] adapting: {steps} coarse evals, R-hat across chains {rhat:.3f}, "
+            f"accurate surrogates {sum(accurate)}/{len(phases)}, HF {sum(int(np.sum(u)) for p in phases for u in p.used_hf)}",
+            flush=True,
+        )
+        if done or steps >= max_coarse_evals:
+            break
+    results = [_finish_adaptive_phase(problem, p, converged=done) for p in phases]
+    for _state, meta, _chain in results:
+        meta["adapt_rhat"] = rhat
+    return results
+
+
 def _init_adaptive_stm_production_states_independent(
     problem: Problem,
     *,
@@ -266,6 +314,20 @@ def _init_adaptive_stm_production_states_independent(
         )
 
     with joblib.Parallel(**parallel_kwargs) as parallel:
+        if online_learning.adapt_rhat is not None:
+            if n_chains < 2:
+                raise ValueError("adapt_rhat compares chains, so it needs at least 2.")
+            phases = [
+                _begin_adaptive_phase(
+                    problem, surrogate=surrogate, gamma_threshold=gamma_threshold, seed=seed_base + i, theta0=theta0[i],
+                    online_learning=online_learning, max_subchain=max_subchain,
+                )
+                for i in range(n_chains)
+            ]
+            return _adapt_until_chains_agree(
+                parallel, phases, problem=problem, max_coarse_evals=max_adapt_coarse_evals,
+                rhat_threshold=online_learning.adapt_rhat,
+            )
         results: list[tuple[_ChunkState, dict[str, Any], MCMCChain]] = parallel(
             joblib.delayed(_one_adaptive_phase)(i) for i in range(n_chains)
         )
@@ -380,6 +442,8 @@ def run_convergence_driven_comparison(
     adaptive_stm_ceiling = max_adapt_coarse_evals if adaptive_stm_adapt_coarse_evals is None else adaptive_stm_adapt_coarse_evals
 
     if shared_adaptive_stm_phase:
+        if online_learning.adapt_rhat is not None:
+            raise ValueError("adapt_rhat compares chains, so it cannot be used with one shared adaptive phase.")
         print(f"--- adaptive_stm: running 1 shared adaptive phase (coarse-eval ceiling={adaptive_stm_ceiling}) ---")
         shared_state, shared_adapt_meta, shared_adapt_chain = _init_adaptive_stm_production_state(
             problem, surrogate=seed_surrogate, gamma_threshold=gamma_threshold,

@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from ns_types import MeshOptions
 from numpy.typing import ArrayLike, NDArray
 from resample import resample_profile
 from scipy.stats import (
@@ -89,6 +90,7 @@ __all__ = [
     "KERNEL",
     "MAX_ADAPT_COARSE_EVALS",
     "MAX_SUBCHAIN",
+    "MESH_SIZE",
     "N_INIT",
     "PARAM_NAMES",
     "POD_REFIT_EVERY",
@@ -154,6 +156,10 @@ L_UP = 0.10
 # not tuned by a real sweep -- see module docstring.
 # ---------------------------------------------------------------------------
 T = 150  # outlet-profile length after resample_profile
+# Every geometry is remeshed, so the output jitters slightly with h1 and L_down. At the
+# solver's default 0.025 that jitter is about as large as the surrogate's error limit
+# (tau = 0.5); at 0.0125 it is at most about a fifth of it, for 4 times the cost.
+MESH_SIZE = 0.0125
 KERNEL: KernelName = "matern52"
 GAMMA_THRESHOLD = 0.01  # 0.1 * the default sigma_obs below, matching MSD's convention
 MAX_ADAPT_COARSE_EVALS = 2000
@@ -253,12 +259,14 @@ def make_forward_model(*, T: int) -> Any:
     same problem MSD's `msd_forward` already handles by clamping its own inputs.
     """
 
+    mesh_opts = MeshOptions(lc_min=MESH_SIZE, lc_max=MESH_SIZE)
+
     def f(theta: FloatArray) -> FloatArray:
         th = np.asarray(theta, dtype=float).ravel()
         if th.shape[0] != 3:
             raise ValueError("Expected theta = [h1, U_in, L_down].")
         try:
-            y, u = hf_solver(float(th[0]), U_in=float(th[1]), h2=H2, L_up=L_UP, L_down=float(th[2]))
+            y, u = hf_solver(float(th[0]), U_in=float(th[1]), h2=H2, L_up=L_UP, L_down=float(th[2]), mesh_opts=mesh_opts)
         except ValueError:
             return np.full(T, 1e6)
         return resample_profile(y, u, T=T)

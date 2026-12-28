@@ -1,0 +1,114 @@
+{
+ "stop_reason": "converged",
+ "rhat": {
+  "log_C": 1.0071763016381636,
+  "log_scar": 1.00047587584477,
+  "scar_angle": 1.0014011548171997,
+  "scar_height": 1.0008231489843011,
+  "log_radius": 1.000535465601681,
+  "fibre_endo": 1.0053236150639668,
+  "fibre_epi": 1.0058280727782798,
+  "log_bf": 1.0070595793022858
+ },
+ "ess_bulk": {
+  "log_C": 702.9926713850291,
+  "log_scar": 901.4334046811354,
+  "scar_angle": 1064.525190071686,
+  "scar_height": 1023.5710014339691,
+  "log_radius": 914.2360227956674,
+  "fibre_endo": 712.8408317774652,
+  "fibre_epi": 723.3251023182977,
+  "log_bf": 716.017922545581
+ },
+ "da_acceptance": [
+  0.9470588235294117,
+  0.95,
+  0.9470588235294117,
+  0.9235294117647059
+ ],
+ "subchain": [
+  50,
+  50,
+  50,
+  50
+ ],
+ "hf_design": 50,
+ "hf_adapt": 663,
+ "hf_enrich": 0,
+ "hf_production": 1364,
+ "enrichment": [],
+ "tau": 0.5,
+ "patience": 5,
+ "adapt_rhat": 1.1,
+ "pod_rank": [
+  21,
+  22,
+  23,
+  22
+ ],
+ "truth": [
+  0.1,
+  1.4,
+  0.7,
+  0.5,
+  0.1,
+  54.0,
+  -66.0,
+  0.15
+ ],
+ "mean": [
+  0.11378193111922824,
+  1.449220009022886,
+  0.7627247318242726,
+  0.5422162952587256,
+  0.030151656022668977,
+  51.77046516083023,
+  -66.7394962061311,
+  0.0896528914067237
+ ],
+ "std": [
+  0.06811669145131413,
+  0.27721798370313777,
+  0.05480092999391638,
+  0.018945213322226345,
+  0.10594415817521827,
+  1.536491876680937,
+  2.5970323262988146,
+  0.09112897458651738
+ ],
+ "adapt": [
+  {
+   "n_adapt_samples": 3992,
+   "adapt_coarse_evals_used": 3992,
+   "converged_adaptive": true,
+   "n_hf": 155,
+   "subsampling_rate": 50,
+   "adapt_rhat": 1.0632324243635114
+  },
+  {
+   "n_adapt_samples": 3968,
+   "adapt_coarse_evals_used": 3968,
+   "converged_adaptive": true,
+   "n_hf": 175,
+   "subsampling_rate": 50,
+   "adapt_rhat": 1.0632324243635114
+  },
+  {
+   "n_adapt_samples": 3968,
+   "adapt_coarse_evals_used": 3968,
+   "converged_adaptive": true,
+   "n_hf": 180,
+   "subsampling_rate": 50,
+   "adapt_rhat": 1.0632324243635114
+  },
+  {
+   "n_adapt_samples": 3940,
+   "adapt_coarse_evals_used": 3940,
+   "converged_adaptive": true,
+   "n_hf": 153,
+   "subsampling_rate": 50,
+   "adapt_rhat": 1.0632324243635114
+  }
+ ],
+ "wall_s": 1775.6542737483978
+}

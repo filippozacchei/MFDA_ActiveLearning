@@ -30,6 +30,7 @@ from gp_active_mcmc.verification.harness import (
 from gp_active_mcmc.verification.rounds import ConvergenceConfig
 
 SEED_STRIDE = 10_000
+MAX_BASELINE_HF = 2_000  # HF cap of adaptive_surrogate_mcmc, as in the other cases
 
 
 def solve_design(problem: Problem, *, seed: int, n_init: int, learning: OnlineLearningConfig, n_jobs: int) -> Any:
@@ -74,7 +75,8 @@ def run_seed(seed: int, args: argparse.Namespace) -> None:
     out.mkdir(parents=True, exist_ok=True)
     problem = build_problem(problem_seed=seed)
     learning = OnlineLearningConfig(
-        pod_refit_every=25, pod_refit_max=10, rank_energy_threshold=args.rank_energy_threshold, tau=args.tau
+        pod_refit_every=25, pod_refit_max=10, rank_energy_threshold=args.rank_energy_threshold, tau=args.tau,
+        patience=args.patience, adapt_rhat=args.adapt_rhat,
     )
     surrogate, X, Y = solve_design(problem, seed=seed, n_init=args.n_init, learning=learning, n_jobs=args.n_jobs)
     starts = chain_starts(problem, args.starts, X, Y, n_chains=args.n_chains, seed_base=seed_base)
@@ -93,7 +95,8 @@ def run_seed(seed: int, args: argparse.Namespace) -> None:
 
     results, chains, surrogates = run_convergence_driven_comparison(
         problem, seed_X=X, seed_surrogate=surrogate, n_chains=args.n_chains, gamma_threshold=0.1 * problem.sigma_obs,
-        max_adapt_coarse_evals=args.max_adapt, convergence=config, theta0=starts, seed_base=seed_base,
+        max_adapt_coarse_evals=MAX_BASELINE_HF, adaptive_stm_adapt_coarse_evals=args.max_adapt,
+        convergence=config, theta0=starts, seed_base=seed_base,
         methods=("adaptive_surrogate_mcmc", "adaptive_stm"), online_learning=learning, max_subchain=50,
         hf_only_reference=hf_reference,
     )
@@ -120,10 +123,14 @@ def main() -> None:
     parser.add_argument("--n-chains", type=int, default=5)
     parser.add_argument("--n-jobs", type=int, default=5, help="Worker processes, at most one per chain is useful.")
     parser.add_argument("--n-init", type=int, default=50, help="Initial HF solves.")
-    parser.add_argument("--tau", type=float, default=None, help="Accuracy setting, see OnlineLearningConfig.")
-    parser.add_argument("--rank-energy-threshold", type=float, default=0.9999, help="Used when --tau is not given.")
+    parser.add_argument("--tau", type=lambda s: None if s == "none" else float(s), default=0.5,
+                        help="Accuracy setting, see OnlineLearningConfig ('none' to switch off).")
+    parser.add_argument("--patience", type=int, default=5, help="Accuracy checks in a row that end adaptation.")
+    parser.add_argument("--adapt-rhat", type=lambda s: None if s == "none" else float(s), default=1.1,
+                        help="End adaptation once R-hat across the chains is at most this value ('none' to switch off).")
+    parser.add_argument("--rank-energy-threshold", type=float, default=0.9999, help="Used with --tau none.")
     parser.add_argument("--starts", choices=["prior", "design"], default="prior", help="Where the chains start.")
-    parser.add_argument("--max-adapt", type=int, default=2_000, help="Surrogate steps allowed in the adaptive phase.")
+    parser.add_argument("--max-adapt", type=int, default=10_000, help="Surrogate steps allowed in the adaptive phase.")
     parser.add_argument("--chunk", type=int, default=500, help="Surrogate steps per round.")
     parser.add_argument("--max-coarse", type=int, default=50_000, help="Surrogate steps allowed per chain.")
     parser.add_argument("--hf-chunk", type=int, default=100, help="HF-only steps per round.")

@@ -269,7 +269,7 @@ def run_adaptive_stm(
         max_subchain=max_subchain,
         grow_factor=2.0,
         shrink_factor=0.5,
-        patience=5,
+        patience=online_learning.patience,
     )
     hook = AdaptiveSubchain(state=state, control=control)
 
@@ -491,7 +491,121 @@ def _init_adaptive_surrogate_mcmc_state(
     )
 
 
+@dataclass
+class _AdaptivePhase:
+    """Resumable state of one chain's adaptive phase."""
+
+    model: ActiveMCMCModel
+    hook: AdaptiveSubchain
+    posterior: list[tda.Posterior]
+    proposal: Any
+    theta_current: FloatArray
+    rng_state: Any
+    samples: list[FloatArray]
+    used_hf: list[NDArray[np.bool_]]
+    coarse_evals_used: int = 0
+
+    def chain(self) -> MCMCChain:
+        return MCMCChain.from_arrays(
+            samples=np.vstack(self.samples),
+            used_hf=np.concatenate(self.used_hf),
+            subchain_length=np.asarray(self.hook.state.subchain_history, dtype=int),
+        )
+
+
 @_seeded
+def _begin_adaptive_phase(
+    problem: Problem,
+    *,
+    surrogate: PODGPSurrogate,
+    gamma_threshold: float,
+    seed: int,
+    theta0: FloatArray | None = None,
+    online_learning: OnlineLearningConfig = DEFAULT_ONLINE_LEARNING,
+    max_subchain: int = 10_000,
+) -> _AdaptivePhase:
+    control = AdaptiveSubchainControl(
+        update_every=5,
+        target_error=_target_rmse(problem, online_learning.tau),
+        min_subchain=1,
+        max_subchain=max_subchain,
+        grow_factor=2.0,
+        shrink_factor=0.5,
+        patience=online_learning.patience,
+    )
+    hook = AdaptiveSubchain(state=AdaptiveSubchainState(subchain_length=10), control=control)
+    model = ActiveMCMCModel(
+        lf_model=_surrogate_for_online_learning(surrogate, online_learning, sigma_obs=problem.sigma_obs),
+        hf_model=problem.hf_forward,
+        gamma_threshold=gamma_threshold,
+        adaptive=hook,
+    )
+    proposal = make_proposal(problem)
+    rng = set_seed(seed)
+    if theta0 is None:
+        theta0 = np.asarray(problem.prior.rvs(random_state=rng), dtype=float)
+    with _suppress_tinyda_output():
+        posterior = _da_posteriors(problem, model)
+    return _AdaptivePhase(
+        model=model, hook=hook, posterior=posterior, proposal=proposal, theta_current=theta0,
+        rng_state=np.random.get_state(), samples=[], used_hf=[],
+    )
+
+
+def _advance_adaptive_phase(
+    phase: _AdaptivePhase, *, max_coarse_evals: int, stop_check: Callable[[], bool]
+) -> _AdaptivePhase:
+    """Continues the phase in chunks of 100 coarse evaluations until `stop_check` returns
+    True after a chunk, or `max_coarse_evals` have been spent since the phase began."""
+    remaining = max_coarse_evals - phase.coarse_evals_used
+    if remaining <= 0:
+        return phase
+    phase.model.log.used_hf.clear()  # flags are read back from the start of the log
+    with _global_rng(phase.rng_state), _suppress_tinyda_output():
+        result = sample_adaptive_active_chain(
+            model=phase.model,
+            posterior=phase.posterior,
+            proposal=phase.proposal,
+            n_coarse_evals=remaining,
+            initial_parameters=phase.theta_current,
+            chain_key="chain_coarse_0",
+            config=ChunkedMCMCConfig(chain_key="chain_coarse_0", chunk_size=100),
+            stop_check=stop_check,
+        )
+        phase.rng_state = np.random.get_state()
+    phase.samples.append(result.chain.samples)
+    phase.used_hf.append(np.asarray(result.chain.extras.used_hf, dtype=bool))
+    phase.theta_current = result.chain.samples[-1]
+    phase.coarse_evals_used += int(result.metadata["coarse_evals_used"])
+    return phase
+
+
+def _finish_adaptive_phase(
+    problem: Problem, phase: _AdaptivePhase, *, converged: bool
+) -> tuple[_ChunkState, dict[str, Any], MCMCChain]:
+    """Freezes the surrogate and returns the chunk-ready production state."""
+    chain = phase.chain()
+    frozen_rate = int(phase.hook.state.subchain_length)
+    adapt_meta = {
+        "n_adapt_samples": int(chain.n_steps),
+        "adapt_coarse_evals_used": phase.coarse_evals_used,
+        "converged_adaptive": converged,
+        "n_hf": int(sum(np.sum(flags) for flags in phase.used_hf)),
+        "subsampling_rate": frozen_rate,
+    }
+    frozen_model = phase.model.freeze()
+    state = _ChunkState(
+        posterior=_da_posteriors(problem, frozen_model),
+        proposal=phase.proposal,
+        theta_current=phase.theta_current,
+        model=frozen_model,
+        subsampling_rate=frozen_rate,
+        chain_key="chain_fine_0",
+        rng_state=phase.rng_state,
+    )
+    return state, adapt_meta, chain
+
+
 def _init_adaptive_stm_production_state(
     problem: Problem,
     *,
@@ -503,64 +617,15 @@ def _init_adaptive_stm_production_state(
     online_learning: OnlineLearningConfig = DEFAULT_ONLINE_LEARNING,
     max_subchain: int = 10_000,
 ) -> tuple[_ChunkState, dict[str, Any], MCMCChain]:
-    """Runs `adaptive_stm`'s adaptive phase to its own `has_converged()` completion.
-    """
-    state_hook = AdaptiveSubchainState(subchain_length=10)
-    control = AdaptiveSubchainControl(
-        update_every=5,
-        target_error=_target_rmse(problem, online_learning.tau),
-        min_subchain=1,
-        max_subchain=max_subchain,
-        grow_factor=2.0,
-        shrink_factor=0.5,
-        patience=5,
+    """Runs one chain's adaptive phase until its own checks pass (`has_converged()`)."""
+    phase = _begin_adaptive_phase(
+        problem, surrogate=surrogate, gamma_threshold=gamma_threshold, seed=seed, theta0=theta0,
+        online_learning=online_learning, max_subchain=max_subchain,
     )
-    hook = AdaptiveSubchain(state=state_hook, control=control)
-
-    model = ActiveMCMCModel(
-        lf_model=_surrogate_for_online_learning(surrogate, online_learning, sigma_obs=problem.sigma_obs),
-        hf_model=problem.hf_forward,
-        gamma_threshold=gamma_threshold,
-        adaptive=hook,
+    phase = _advance_adaptive_phase(
+        phase, max_coarse_evals=max_adapt_coarse_evals, stop_check=phase.hook.has_converged
     )
-    proposal = make_proposal(problem)
-    rng = set_seed(seed)
-    if theta0 is None:
-        theta0 = np.asarray(problem.prior.rvs(random_state=rng), dtype=float)
-
-    with _suppress_tinyda_output():
-        adapt_result = sample_adaptive_active_chain(
-            model=model,
-            posterior=_da_posteriors(problem, model),
-            proposal=proposal,
-            n_coarse_evals=max_adapt_coarse_evals,
-            initial_parameters=theta0,
-            chain_key="chain_coarse_0",
-            config=ChunkedMCMCConfig(chain_key="chain_coarse_0", chunk_size=100),
-            stop_check=hook.has_converged,
-        )
-    adapt_meta = {
-        "n_adapt_samples": int(adapt_result.chain.n_steps),
-        "adapt_coarse_evals_used": int(adapt_result.metadata["coarse_evals_used"]),
-        "converged_adaptive": bool(hook.has_converged()),
-        "n_hf": int(np.sum(np.asarray(adapt_result.chain.extras.used_hf))),
-        "subsampling_rate": int(hook.state.subchain_length),
-    }
-
-    frozen_model = model.freeze()
-    frozen_rate = int(hook.state.subchain_length)
-    theta_last = adapt_result.chain.samples[-1]
-
-    state = _ChunkState(
-        posterior=_da_posteriors(problem, frozen_model),
-        proposal=proposal,
-        theta_current=theta_last,
-        model=frozen_model,
-        subsampling_rate=frozen_rate,
-        chain_key="chain_fine_0",
-        rng_state=np.random.get_state(),
-    )
-    return state, adapt_meta, adapt_result.chain
+    return _finish_adaptive_phase(problem, phase, converged=bool(phase.hook.has_converged()))
 
 
 def _init_adaptive_stm_production_state_from_frozen(

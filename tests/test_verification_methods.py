@@ -11,6 +11,7 @@ from scipy.stats import multivariate_normal
 from gp_active_mcmc.inference import AdaptiveSubchainControl
 from gp_active_mcmc.verification import methods
 from gp_active_mcmc.verification.design import OnlineLearningConfig, build_initial_surrogate
+from gp_active_mcmc.verification.harness import _init_adaptive_stm_production_states_independent
 from gp_active_mcmc.verification.methods import (
     _SEED_OFFSETS,
     _init_adaptive_stm_production_state,
@@ -45,6 +46,7 @@ class _Problem:
     y_obs: np.ndarray
     sigma_obs: float
     hf_forward: Any
+    param_names: tuple[str, ...] = ("k", "c")
 
 
 def _make_problem() -> _Problem:
@@ -166,3 +168,58 @@ def test_tau_sets_both_pod_tolerance_and_target_error(monkeypatch: pytest.Monkey
 
     with pytest.raises(ValueError, match="tau"):
         OnlineLearningConfig(tau=0.0)
+
+
+@_IGNORE_SUBSAMPLING_RATE_DEPRECATION
+def test_patience_is_the_number_of_checks_that_end_adaptation() -> None:
+    problem = _make_problem()
+    surrogate, _X, _Y = build_initial_surrogate(problem, np.random.default_rng(0), n_init=8, kernel="rbf")
+
+    def adapted(config: OnlineLearningConfig) -> tuple[dict[str, Any], Any]:
+        _state, meta, chain = _init_adaptive_stm_production_state(
+            problem, surrogate=surrogate, gamma_threshold=0.005, max_adapt_coarse_evals=5_000, seed=0,
+            online_learning=config, max_subchain=5,
+        )
+        return meta, chain.samples
+
+    default, samples = adapted(OnlineLearningConfig())
+    same, samples_5 = adapted(OnlineLearningConfig(patience=5))
+    longer, samples_15 = adapted(OnlineLearningConfig(patience=15))
+    np.testing.assert_array_equal(samples, samples_5)
+    assert default["converged_adaptive"] and longer["converged_adaptive"]
+    assert longer["n_hf"] > default["n_hf"] == same["n_hf"]
+    np.testing.assert_array_equal(samples_15[: len(samples)], samples)  # only the stopping point moves
+
+    with pytest.raises(ValueError, match="patience"):
+        OnlineLearningConfig(patience=0)
+
+
+@_IGNORE_SUBSAMPLING_RATE_DEPRECATION
+@pytest.mark.parametrize("n_jobs", [1, 2])
+def test_adapt_rhat_ends_all_adaptive_phases_together(n_jobs: int) -> None:
+    problem = _make_problem()
+    surrogate, _X, _Y = build_initial_surrogate(problem, np.random.default_rng(0), n_init=8, kernel="rbf")
+    starts = np.asarray([problem.prior.rvs(random_state=np.random.default_rng(i)) for i in range(3)], dtype=float)
+
+    def adapted(config: OnlineLearningConfig, budget: int = 5_000) -> list[Any]:
+        return _init_adaptive_stm_production_states_independent(
+            problem, surrogate=surrogate, gamma_threshold=0.005, max_adapt_coarse_evals=budget, seed_base=0,
+            n_chains=3, theta0=starts, online_learning=config, max_subchain=5, n_jobs=n_jobs, parallel_backend=None,
+        )
+
+    alone = adapted(OnlineLearningConfig())
+    together = adapted(OnlineLearningConfig(adapt_rhat=1.1))
+    assert all(meta["converged_adaptive"] and meta["adapt_rhat"] <= 1.1 for _state, meta, _chain in together)
+    assert len({meta["adapt_coarse_evals_used"] for _state, meta, _chain in together}) == 1
+    for (_s, _m, chain), (_state, meta, longer) in zip(alone, together, strict=True):
+        assert longer.n_steps >= chain.n_steps
+        np.testing.assert_array_equal(longer.samples[: chain.n_steps], chain.samples)  # rounds do not alter the chain
+        assert meta["n_hf"] == int(np.sum(longer.extras.used_hf))
+
+    # A threshold that cannot be met: the budget ends the phase, and that is reported.
+    impossible = adapted(OnlineLearningConfig(adapt_rhat=1.0 + 1e-12), budget=1_000)
+    assert not any(meta["converged_adaptive"] for _state, meta, _chain in impossible)
+    assert all(meta["adapt_coarse_evals_used"] == 1_000 for _state, meta, _chain in impossible)
+
+    with pytest.raises(ValueError, match="adapt_rhat"):
+        OnlineLearningConfig(adapt_rhat=1.0)

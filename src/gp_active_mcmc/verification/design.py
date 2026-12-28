@@ -48,8 +48,21 @@ class OnlineLearningConfig:
     # `rank_energy_threshold` and a target RMSE of `sigma_obs`. With tau, the target RMSE is
     # tau * sigma_obs / sqrt(m), and the discarded POD modes may use at most half of it.
     tau: float | None = None
+    # Consecutive accuracy checks (one every 5 HF corrections) `adaptive_stm` must pass
+    # before its adaptive phase ends.
+    patience: int = 5
+    # If set, `adaptive_stm`'s chains adapt in rounds and all stop together, once every
+    # surrogate passes its checks and R-hat across the chains (second half of their samples)
+    # is at most this value for every parameter. The chains only share samples, for this test;
+    # surrogates and proposals stay separate. For M chains R-hat is about sqrt(1 + M / ESS), so 1.1 with
+    # 4 chains means roughly 20 effective samples. None: each chain stops on its own checks.
+    adapt_rhat: float | None = None
 
     def __post_init__(self) -> None:
+        if self.patience <= 0:
+            raise ValueError("patience must be positive.")
+        if self.adapt_rhat is not None and self.adapt_rhat <= 1.0:
+            raise ValueError("adapt_rhat must be greater than 1.")
         if self.tau is not None and self.tau <= 0:
             raise ValueError("tau must be positive.")
 

@@ -1,31 +1,41 @@
-"""Compares `adaptive_stm` with and without the `tau` setting on the mass-spring-damper.
+"""Compares ways to end `adaptive_stm`'s adaptive phase on the mass-spring-damper or Navier-Stokes.
 
-`default` keeps 99% of the POD energy and stops adapting at RMSE <= sigma_obs. `tau_<tau>`
-sets both the POD rank and that target from `tau`. Everything else is identical, seeds
-included, and matches the settings of the stored sweep. Uses that sweep's HF-only posterior as reference.
+All rules use the same `tau`, problems, random starts and seeds. `checks_5` and `checks_15`:
+each chain stops after that many accuracy checks in a row. `rhat`: 5 checks, and R-hat across
+the adapting chains at most 1.1. The stored sweep's HF-only posterior is the reference, unless
+it was computed on another mesh: then the surrogates are tested on the run's own posterior.
 
-    python compare_stopping_rules.py --n-seeds 25 --n-jobs 5
+    python compare_adaptation_rules.py --case toy_problem --n-seeds 10 --n-jobs 5
+    python compare_adaptation_rules.py --case navier_stokes --n-seeds 6 --n-jobs 6 --rules checks_5 rhat
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib
 import json
 import os
+import sys
 import time
+from pathlib import Path
 
 import joblib
-import msd_methods as m
 import numpy as np
 
 from gp_active_mcmc.inference import ActiveGPLogLike
 from gp_active_mcmc.utils.rng import set_seed
 from gp_active_mcmc.verification import methods
-from gp_active_mcmc.verification.methods import _SEED_OFFSETS, _init_adaptive_stm_production_state
+from gp_active_mcmc.verification.harness import (
+    _chain_starts,
+    _init_adaptive_stm_production_states_independent,
+)
+from gp_active_mcmc.verification.methods import _SEED_OFFSETS
 
+CASES = {"toy_problem": "msd_methods", "navier_stokes": "ns_methods"}
 N_CHAINS = 5
 SEED_STRIDE = 10_000  # as in run.py
+RULES = {"checks_5": {"patience": 5}, "checks_15": {"patience": 15}, "rhat": {"patience": 5, "adapt_rhat": 1.1}}
 
 
 class DiagonalGPLogLike(ActiveGPLogLike):
@@ -37,6 +47,13 @@ class DiagonalGPLogLike(ActiveGPLogLike):
         return float(-0.5 * np.sum((np.asarray(y_pred) - self.data) ** 2 / total + np.log(total)))
 
 
+def load_case(case: str):
+    folder = str(Path(__file__).resolve().parent / case)
+    if folder not in sys.path:
+        sys.path.insert(0, folder)
+    return importlib.import_module(CASES[case])
+
+
 def loglike_error(problem, y_hf, y_lf) -> float:
     """HF minus surrogate log-likelihood, up to a constant."""
     noise = problem.sigma_obs**2
@@ -46,13 +63,13 @@ def loglike_error(problem, y_hf, y_lf) -> float:
     return float(-0.5 * (hf - lf))
 
 
-def run_one(ref: dict, tau: float | None) -> dict:
+def run_one(case: str, ref: dict, rule: str, tau: float, max_adapt: int, n_test: int) -> dict:
+    m = load_case(case)
     methods.ActiveGPLogLike = DiagonalGPLogLike
     seed, t0 = ref["seed"], time.time()
-    np.random.seed(seed)  # tinyDA draws from numpy's global generator
     learning = m.OnlineLearningConfig(
         pod_refit_every=ref["pod_refit_every"], pod_refit_max=ref["pod_refit_max"],
-        rank_energy_threshold=ref["rank_energy_threshold"], rank_max=ref["rank_max"], tau=tau,
+        rank_energy_threshold=ref["rank_energy_threshold"], rank_max=ref["rank_max"], tau=tau, **RULES[rule],
     )
     problem = m.build_problem(problem_seed=seed, sigma_obs=ref["sigma_obs"])
     surrogate, X, _ = m.build_initial_surrogate(
@@ -60,24 +77,27 @@ def run_one(ref: dict, tau: float | None) -> dict:
         rank_energy_threshold=learning.rank_energy_threshold, rank_max=learning.rank_max, tau=tau,
     )
     base = seed * SEED_STRIDE
-    theta0 = np.asarray(problem.prior.rvs(random_state=set_seed(999 + len(X) + base)), dtype=float)
-    phases = [
-        _init_adaptive_stm_production_state(
-            problem, surrogate=surrogate, gamma_threshold=ref["gamma_threshold"],
-            max_adapt_coarse_evals=ref["max_adapt_coarse_evals"], seed=base + _SEED_OFFSETS["adaptive_stm"] + i,
-            theta0=theta0, online_learning=learning, max_subchain=ref["max_subchain"],
+    with open(os.devnull, "w") as null, contextlib.redirect_stdout(null):
+        phases = _init_adaptive_stm_production_states_independent(
+            problem, surrogate=surrogate, gamma_threshold=ref["gamma_threshold"], max_adapt_coarse_evals=max_adapt,
+            seed_base=base + _SEED_OFFSETS["adaptive_stm"], n_chains=N_CHAINS,
+            theta0=_chain_starts(problem, None, n_chains=N_CHAINS, seed_base=base),
+            online_learning=learning, max_subchain=ref["max_subchain"], n_jobs=1, parallel_backend=None,
         )
-        for i in range(N_CHAINS)
-    ]
-    config = m.ConvergenceConfig(chunk_size=100, max_total_coarse_evals=30_000, min_ess=400.0, burn_in_fraction=0.1)
+    config = m.ConvergenceConfig(chunk_size=100, max_total_coarse_evals=50_000, min_ess=400.0, burn_in_fraction=0.1)
     with open(os.devnull, "w") as null, contextlib.redirect_stdout(null):
         run = m.run_until_rhat_converged([lambda s=p[0]: s for p in phases], config=config, param_names=m.PARAM_NAMES)
 
     hf = ref["posterior"]["hf_only"]["pooled"]
     ref_mean, ref_cov = np.array(hf["posterior_mean"]), np.array(hf["posterior_cov"])
     post = np.concatenate([c.samples[run["burn_in"] or 0:] for c in run["chains"]])
+    mesh_size = getattr(m, "MESH_SIZE", None)
+    has_reference = ref.get("mesh_size") == mesh_size
+    if not has_reference:
+        ref_mean, ref_cov = post.mean(0), np.cov(post.T)
     # Actual log-likelihood error of each frozen surrogate, on points from the reference posterior.
-    test = np.random.default_rng(seed).multivariate_normal(ref_mean, ref_cov, size=100)
+    test = np.random.default_rng(seed).multivariate_normal(ref_mean, ref_cov, size=n_test)
+    test = [x for x in test if np.isfinite(problem.prior.logpdf(x))]
     y_hf = [np.asarray(problem.hf_forward(x)) for x in test]
     spread = [
         float(np.std([loglike_error(problem, y, p[0].model.coarse(x)) for x, y in zip(test, y_hf, strict=True)]))
@@ -86,8 +106,8 @@ def run_one(ref: dict, tau: float | None) -> dict:
     adapt = [int(np.sum(p[2].extras.used_hf)) for p in phases]
     production = [int(np.sum(c.extras.used_hf)) for c in run["chains"]]
     return {
-        "seed": seed, "rule": "default" if tau is None else f"tau_{tau:g}",
-        "converged": bool(run["converged"]), "ess_min": float(min(run["ess_bulk"].values())),
+        "seed": seed, "rule": rule, "tau": tau, "adapt_rhat": phases[0][1].get("adapt_rhat"),
+        "converged": bool(run["converged"]), "ess_min": float(min((run["ess_bulk"] or {"none": 0.0}).values())),
         "hf_design": len(X), "hf_adapt": sum(adapt), "hf_production": sum(production),
         "hf_total": len(X) + sum(adapt) + sum(production),
         "adapt_converged": [p[1]["converged_adaptive"] for p in phases],
@@ -96,23 +116,29 @@ def run_one(ref: dict, tau: float | None) -> dict:
         "subchain": [p[0].subsampling_rate for p in phases],
         "acceptance": [float(np.mean(np.any(np.diff(c.samples, axis=0) != 0, axis=1))) for c in run["chains"]],
         "loglike_error_sd": spread,
-        "w2_ref": float(m.gaussian_wasserstein2(post.mean(0), np.cov(post.T), ref_mean, ref_cov)),
+        "mesh_size": mesh_size,
+        "w2_ref": float(m.gaussian_wasserstein2(post.mean(0), np.cov(post.T), ref_mean, ref_cov)) if has_reference else None,
         "posterior_mean": post.mean(0).tolist(), "wall_s": time.time() - t0,
     }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--case", choices=list(CASES), default="toy_problem")
     parser.add_argument("--n-seeds", type=int, default=25)
     parser.add_argument("--start-seed", type=int, default=0)
-    parser.add_argument("--tau", type=float, nargs="*", default=[0.5])
+    parser.add_argument("--rules", nargs="+", choices=list(RULES), default=list(RULES))
+    parser.add_argument("--tau", type=float, default=0.5)
+    parser.add_argument("--max-adapt", type=int, default=10_000, help="Surrogate steps allowed in the adaptive phase.")
+    parser.add_argument("--n-test", type=int, default=100, help="Reference-posterior points for the surrogate error.")
     parser.add_argument("--n-jobs", type=int, default=1, help="Problems run in parallel; chains stay sequential.")
     args = parser.parse_args()
+    m = load_case(args.case)
     with open(m.RESULTS_DIR / "sweep_convergence_driven.jsonl") as f:
         refs = {r["seed"]: r for r in map(json.loads, f)}
     seeds = range(args.start_seed, args.start_seed + args.n_seeds)
-    jobs = [joblib.delayed(run_one)(refs[s], tau) for s in seeds for tau in (None, *args.tau)]
-    out = m.RESULTS_DIR / "tau_setting.jsonl"
+    jobs = [joblib.delayed(run_one)(args.case, refs[s], rule, args.tau, args.max_adapt, args.n_test) for s in seeds for rule in args.rules]
+    out = m.RESULTS_DIR / "adaptation_rules.jsonl"
     with open(out, "w") as f:
         for row in joblib.Parallel(n_jobs=args.n_jobs, return_as="generator")(jobs):
             f.write(json.dumps(row) + "\n")

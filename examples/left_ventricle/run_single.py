@@ -34,6 +34,7 @@ from gp_active_mcmc.verification.design import (
     _adaptive_pod_rank,
     build_initial_surrogate,
 )
+from gp_active_mcmc.verification.harness import _init_adaptive_stm_production_states_independent
 from gp_active_mcmc.verification.methods import _init_adaptive_stm_production_state
 from gp_active_mcmc.verification.rounds import ConvergenceConfig, run_until_rhat_converged
 
@@ -42,7 +43,7 @@ parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--n-chains", type=int, default=4)
 parser.add_argument("--n-init", type=int, default=50)
 parser.add_argument("--max-adapt", type=int, default=2000)
-parser.add_argument("--max-coarse", type=int, default=20_000)
+parser.add_argument("--max-coarse", type=int, default=50_000)
 parser.add_argument("--reuse-adapt", action="store_true", help="Reuse the saved adaptive phase.")
 parser.add_argument("--subchain", type=int, default=None, help="Override the production subchain length.")
 parser.add_argument("--enrich", type=int, nargs="*", default=[], metavar="N",
@@ -51,6 +52,9 @@ parser.add_argument("--no-tune", action="store_true", help="Freeze the proposal 
 parser.add_argument("--tau", type=float, default=None,
                     help="Run the library's method unchanged with this accuracy setting: separate surrogates, and the "
                     "proposal keeps adapting in production (no pooling, tuning or freezing of the proposal).")
+parser.add_argument("--patience", type=int, default=5, help="Accuracy checks in a row that end adaptation.")
+parser.add_argument("--adapt-rhat", type=float, default=None,
+                    help="With --tau: end adaptation once R-hat across the chains is at most this value.")
 parser.add_argument("--tag", default="", help="Suffix for the production outputs.")
 args = parser.parse_args()
 
@@ -157,7 +161,8 @@ def adapt(problem, surrogate, theta0, seed):
         problem, surrogate=surrogate, gamma_threshold=0.1 * problem.sigma_obs, max_adapt_coarse_evals=args.max_adapt,
         seed=seed, theta0=theta0, max_subchain=50,
         # 0.99 keeps too few modes to represent the scar; see the POD ranks in the output.
-        online_learning=OnlineLearningConfig(pod_refit_every=25, pod_refit_max=10, rank_energy_threshold=0.9999, tau=args.tau),
+        online_learning=OnlineLearningConfig(pod_refit_every=25, pod_refit_max=10, rank_energy_threshold=0.9999, tau=args.tau,
+                                             patience=args.patience),
     )
     old = state.proposal
     meta = {**meta, "n_hf": int(np.sum(chain.extras.used_hf)), "scaling": float(old.scaling), "wall_s": time.time() - t}
@@ -181,6 +186,15 @@ def run_adaptive_phase(problem, t0):
     print(f"[{time.time() - t0:.0f}s] design done, POD rank {surrogate.pod.rank}", flush=True)
 
     starts = problem.prior.rvs(size=args.n_chains, random_state=np.random.default_rng(77 + args.seed))
+    if args.adapt_rhat is not None:
+        assert args.tau is not None, "--adapt-rhat needs --tau"
+        return _init_adaptive_stm_production_states_independent(
+            problem, surrogate=surrogate, gamma_threshold=0.1 * problem.sigma_obs, max_adapt_coarse_evals=args.max_adapt,
+            seed_base=400 + args.seed * 10_000, n_chains=args.n_chains, theta0=starts, max_subchain=50,
+            online_learning=OnlineLearningConfig(pod_refit_every=25, pod_refit_max=10, tau=args.tau, patience=args.patience,
+                                                 adapt_rhat=args.adapt_rhat),
+            n_jobs=args.n_chains, parallel_backend=None,
+        )
     res = joblib.Parallel(n_jobs=args.n_chains)(
         joblib.delayed(adapt)(problem, surrogate, s, 400 + args.seed * 10_000 + i) for i, s in enumerate(starts)
     )
@@ -226,21 +240,22 @@ def main() -> None:
         config=ConvergenceConfig(chunk_size=10 * max(r[0].subsampling_rate for r in res), max_total_coarse_evals=args.max_coarse, min_ess=400.0, patience=3,
                                  n_jobs=args.n_chains, burn_in_fraction=0.1),
     )
-    chains = [c.samples for c in run["chains"]]
-    b = run["burn_in"] or 0
-    post = np.concatenate([c[b:] for c in chains])
+    # Chains differ in length when their subchains do: save them one by one, before anything else.
+    chains = [np.asarray(c.samples) for c in run["chains"]]
+    burn = [int(0.1 * len(c)) for c in chains]
+    if args.tau is None:
+        out = out.with_name(out.name + args.tag)
+    np.savez(f"{out}_chains.npz", burn_in=burn, **{f"chain_{i + 1}": c for i, c in enumerate(chains)})
+    post = np.concatenate([c[b:] for c, b in zip(chains, burn, strict=True)])
     prod_hf = sum(int(np.sum(c.extras.used_hf)) for c in run["chains"])
     accept = [float(np.mean(np.any(np.diff(c, axis=0) != 0, axis=1))) for c in chains]
     summary = {
         "stop_reason": run["stop_reason"], "rhat": run["rhat"], "ess_bulk": run["ess_bulk"], "da_acceptance": accept,
         "subchain": [r[0].subsampling_rate for r in res], "hf_design": args.n_init, "hf_adapt": sum(m["n_hf"] for m in metas), "hf_enrich": sum(args.enrich), "hf_production": prod_hf, "enrichment": enrichment,
-        "tau": args.tau, "pod_rank": [r[0].model.lf_model.pod.rank for r in res],
+        "tau": args.tau, "patience": args.patience, "adapt_rhat": args.adapt_rhat, "pod_rank": [r[0].model.lf_model.pod.rank for r in res],
         "truth": problem.theta_true.tolist(), "mean": post.mean(0).tolist(), "std": post.std(0).tolist(),
         "adapt": metas, "wall_s": time.time() - t0,
     }
-    if args.tau is None:
-        out = out.with_name(out.name + args.tag)
-    np.savez(f"{out}_chains.npz", chains=np.array(chains), burn_in=b)
     (RESULTS_DIR / f"{out.name}.json").write_text(json.dumps(summary, indent=1, default=float))
     print("\n" + json.dumps(summary, indent=1, default=float), flush=True)
 

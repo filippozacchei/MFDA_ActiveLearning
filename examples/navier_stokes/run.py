@@ -45,6 +45,7 @@ from ns_methods import (
     KERNEL,
     MAX_ADAPT_COARSE_EVALS,
     MAX_SUBCHAIN,
+    MESH_SIZE,
     N_INIT,
     POD_REFIT_EVERY,
     RANK_ENERGY_THRESHOLD,
@@ -102,7 +103,8 @@ def _jsonl_path(tag: str) -> Path:
 def _hf_only_cache_path(problem_seed: int, tag: str) -> Path:
     # "own_starts": each chain has its own starting point. Older caches (seed_<n>.joblib)
     # started all chains at one point and are left alone, neither reused nor overwritten.
-    return RESULTS_DIR / "hf_only_cache" / (tag or "default") / f"seed_{problem_seed}_own_starts.joblib"
+    # The mesh size is in the name because chains from another mesh target another posterior.
+    return RESULTS_DIR / "hf_only_cache" / (tag or "default") / f"seed_{problem_seed}_own_starts_mesh{MESH_SIZE}.joblib"
 
 
 def _hf_only_cache_key(*, n_chains: int, sigma_obs: float, convergence: ConvergenceConfig) -> Any:
@@ -314,12 +316,15 @@ def run_one_seed(
             "seed": problem_seed,
             "n_init": n_init,
             "sigma_obs": sigma_obs,
+            "mesh_size": MESH_SIZE,
             "gamma_threshold": gamma_threshold,
             "max_adapt_coarse_evals": max_adapt_coarse_evals,
             "adaptive_stm_adapt_coarse_evals": adaptive_stm_adapt_coarse_evals,
             "rank_energy_threshold": online_learning.rank_energy_threshold,
             "rank_max": online_learning.rank_max,
             "tau": online_learning.tau,
+            "patience": online_learning.patience,
+            "adapt_rhat": online_learning.adapt_rhat,
             "pod_refit_every": online_learning.pod_refit_every,
             "pod_refit_max": online_learning.pod_refit_max,
             "max_subchain": max_subchain,
@@ -373,12 +378,15 @@ def run_one_seed(
         "seed": problem_seed,
         "n_init": n_init,
         "sigma_obs": sigma_obs,
+        "mesh_size": MESH_SIZE,
         "gamma_threshold": gamma_threshold,
         "max_adapt_coarse_evals": max_adapt_coarse_evals,
         "adaptive_stm_adapt_coarse_evals": adaptive_stm_adapt_coarse_evals,
         "rank_energy_threshold": online_learning.rank_energy_threshold,
         "rank_max": online_learning.rank_max,
         "tau": online_learning.tau,
+        "patience": online_learning.patience,
+        "adapt_rhat": online_learning.adapt_rhat,
         "pod_refit_every": online_learning.pod_refit_every,
         "pod_refit_max": online_learning.pod_refit_max,
         "max_subchain": max_subchain,
@@ -430,10 +438,19 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Upper bound on the adaptively-derived rank, wherever it's derived. No bound by default.",
     )
     design.add_argument(
-        "--tau", type=float, default=None,
-        help="Tolerated log-likelihood error of the surrogate (e.g. 0.5). Sets both the POD rank and the RMSE "
-        "that ends the adaptive phase, tau * sigma_obs / sqrt(n_obs). Replaces --rank-energy-threshold and the "
-        "default target of sigma_obs.",
+        "--tau", type=lambda s: None if s == "none" else float(s), default=0.5,
+        help="Tolerated log-likelihood error of the surrogate (default 0.5). Sets both the POD rank and the RMSE "
+        "that ends the adaptive phase, tau * sigma_obs / sqrt(n_obs). With 'none', --rank-energy-threshold sets "
+        "the rank and the target is sigma_obs.",
+    )
+    design.add_argument(
+        "--patience", type=int, default=5,
+        help="Accuracy checks in a row a surrogate must pass before its adaptive phase ends.",
+    )
+    design.add_argument(
+        "--adapt-rhat", type=lambda s: None if s == "none" else float(s), default=1.1,
+        help="End all adaptive phases together, once R-hat across the chains is at most this value (default 1.1) and "
+        "every surrogate passes its checks. With 'none', each chain stops on its own checks.",
     )
 
     problem = parser.add_argument_group("problem / methods")
@@ -447,9 +464,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "adaptive_surrogate_mcmc.",
     )
     problem.add_argument(
-        "--adaptive-stm-adapt-coarse-evals", type=int, default=None, dest="adaptive_stm_adapt_coarse_evals",
+        "--adaptive-stm-adapt-coarse-evals", type=int, default=10_000, dest="adaptive_stm_adapt_coarse_evals",
         help="Decouples adaptive_stm's adaptive-phase ceiling from --max-adapt-coarse-evals (they aren't the "
-        "same currency: coarse evals vs. real HF calls). Shared with --max-adapt-coarse-evals by default.",
+        "same currency: coarse evals vs. real HF calls).",
     )
     problem.add_argument(
         "--max-subchain", type=int, default=MAX_SUBCHAIN,
@@ -473,7 +490,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--chunk-size", type=int, default=50, help="Coarse evals advanced per round before re-checking convergence."
     )
     convergence.add_argument(
-        "--max-total-coarse-evals", type=int, default=30_000, help="Safety cap on coarse-eval cost per method."
+        "--max-total-coarse-evals", type=int, default=50_000, help="Safety cap on coarse-eval cost per method."
     )
     convergence.add_argument("--rhat-threshold", type=float, default=1.01, help="R-hat convergence threshold.")
     convergence.add_argument("--min-ess", type=float, default=400.0, help="Minimum bulk-ESS to declare convergence.")
@@ -513,6 +530,7 @@ def main() -> None:
     online_learning = OnlineLearningConfig(
         pod_refit_every=args.pod_refit_every, pod_refit_max=args.pod_refit_max,
         rank_energy_threshold=args.rank_energy_threshold, rank_max=args.rank_max, tau=args.tau,
+        patience=args.patience, adapt_rhat=args.adapt_rhat,
     )
 
     mode = "a" if args.start_seed > 0 and jsonl_path.exists() else "w"

@@ -21,8 +21,10 @@ RESULTS_DIR = Path(__file__).parent / "results"
 # theta = (log C/2kPa, log scar factor, scar angle [rad], scar height, log radius/18mm,
 #          endocardial fibre angle [deg], epicardial fibre angle [deg], log b_f/8)
 PARAM_NAMES = ("log_C", "log_scar", "scar_angle", "scar_height", "log_radius", "fibre_endo", "fibre_epi", "log_bf")
-PRIOR_MEAN = np.array([0.0, 1.0, 0.0, 0.5, 0.0, 60.0, -60.0, 0.0])
-PRIOR_STD = np.array([0.3, 0.5, 1.0, 0.15, 0.25, 8.0, 8.0, 0.25])
+# The scar position prior stands for an approximate location from contrast MRI: about 17 deg and
+# 0.1 of the height. Its centre is one standard deviation off the true position on purpose.
+PRIOR_MEAN = np.array([0.0, 1.0, 1.0, 0.4, 0.0, 60.0, -60.0, 0.0])
+PRIOR_STD = np.array([0.3, 0.5, 0.3, 0.1, 0.25, 8.0, 8.0, 0.25])
 THETA_TRUE = np.array([0.1, 1.4, 0.7, 0.5, 0.1, 54.0, -66.0, 0.15])
 
 SIGMA_OBS = 0.5  # mm
