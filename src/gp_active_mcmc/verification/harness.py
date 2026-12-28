@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, cast
 
 import joblib
@@ -85,6 +86,7 @@ def _run_monitored_replicates(
     param_names: tuple[str, ...],
     max_hf_evals: int | None = None,
     post_round_hook: Callable[[list[_ChunkState], list[int]], tuple[list[_ChunkState], list[int]]] | None = None,
+    checkpoint: Path | None = None,
 ) -> dict[str, Any]:
     return run_until_rhat_converged(
         init_fns,
@@ -92,7 +94,7 @@ def _run_monitored_replicates(
         param_names=param_names,
         max_hf_evals=max_hf_evals,
         label=label,
-        post_round_hook=post_round_hook,
+        post_round_hook=post_round_hook, checkpoint=checkpoint,
     )
 
 
@@ -171,6 +173,7 @@ def _run_method_and_summarize(
     post_round_hook: Callable[[list[_ChunkState], list[int]], tuple[list[_ChunkState], list[int]]] | None = None,
     n_coarse_eval_units: int | list[int] | None = None,
     announce_start: bool = True,
+    checkpoint: Path | None = None,
 ) -> tuple[dict[str, Any], list[MCMCChain], list[_ChunkState]]:
     """Runs one method's monitored replicate loop and attaches its pooled summary --
     the tail every method block in `run_convergence_driven_comparison` shares
@@ -181,7 +184,7 @@ def _run_method_and_summarize(
         print(f"--- {label}: {len(init_fns)} chains ---")
     run = _run_monitored_replicates(
         init_fns, label=label, config=convergence, param_names=param_names,
-        max_hf_evals=max_hf_evals, post_round_hook=post_round_hook,
+        max_hf_evals=max_hf_evals, post_round_hook=post_round_hook, checkpoint=checkpoint,
     )
     chains, final_states = _take_monitored_outputs(run)
     _attach_pooled_summary(
@@ -199,6 +202,7 @@ def run_hf_only_reference(
     convergence: ConvergenceConfig,
     seed_base: int = 0,
     theta0: FloatArray | None = None,
+    checkpoint: Path | None = None,
 ) -> tuple[dict[str, Any], list[MCMCChain]]:
     """Runs the `hf_only` reference alone: `n_chains` replicate MH chains, every step a
     real HF call (no surrogate at all), monitored to R-hat/ESS convergence exactly like
@@ -234,6 +238,7 @@ def run_hf_only_reference(
     hf_init_fns: list[Callable[[], _ChunkState]] = [_make_hf_only_init(i) for i in range(n_chains)]
     hf_run, hf_chains, _hf_states = _run_method_and_summarize(
         "hf_only", hf_init_fns, convergence=convergence, param_names=param_names, problem=problem, n_offline_hf=0,
+        checkpoint=checkpoint,
     )
     return hf_run, hf_chains
 

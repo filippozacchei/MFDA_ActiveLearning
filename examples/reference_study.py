@@ -2,12 +2,14 @@
 
     python reference_study.py --case toy_problem --seeds 0 --n-jobs 5
 
-Every step of these chains is an HF solve, so this is the most expensive part of a case. Chains are
-saved only when a problem is finished; finished problems are skipped.
+Every step of these chains is an HF solve, so this is the most expensive part of a case. Finished
+problems are skipped, and an interrupted one continues from its last save (about one a minute, between
+rounds of 100 steps).
 """
 
 from __future__ import annotations
 
+import hashlib
 import time
 
 import numpy as np
@@ -36,12 +38,18 @@ def main() -> None:
             print(f"problem {seed}: already done")
             continue
         t0, problem = time.time(), m.build_problem(problem_seed=seed)
+        folder = m.RESULTS_DIR / "reference"
+        # The name depends on the data (rounded, as machines differ in the last digits), so a
+        # changed problem never continues from another one's chains.
+        data = hashlib.sha256((np.round(problem.y_obs, 6) + 0.0).tobytes()).hexdigest()[:8]
+        checkpoint = folder / f"seed_{seed}_mesh{getattr(m, 'MESH_SIZE', None)}_{data}.partial"
         run, chains = run_hf_only_reference(
             problem, n_chains=N_CHAINS, seed_base=seed * SEED_STRIDE, theta0=chain_starts(problem, seed),
             convergence=ConvergenceConfig(
                 chunk_size=100, max_total_coarse_evals=MAX_SAMPLING, rhat_threshold=RHAT, min_ess=MIN_ESS,
                 burn_in_fraction=0.1, n_jobs=args.n_jobs,
             ),
+            checkpoint=checkpoint,
         )
         samples = np.concatenate([c.samples[run["burn_in"] or 0:] for c in chains])
         row = {
@@ -50,10 +58,10 @@ def main() -> None:
             "theta_true": np.asarray(problem.theta_true).tolist(), "posterior_mean": samples.mean(0).tolist(),
             "posterior_cov": np.cov(samples.T).tolist(), "wall_s": time.time() - t0,
         }
-        folder = m.RESULTS_DIR / "reference"
         folder.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(folder / f"seed_{seed}_chains.npz", **{f"chain_{i}": c.samples for i, c in enumerate(chains)})
         add_row(args.case, "reference", row)
+        checkpoint.unlink(missing_ok=True)
         print({k: v for k, v in row.items() if k != "posterior_cov"}, flush=True)
 
 

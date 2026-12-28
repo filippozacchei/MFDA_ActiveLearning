@@ -8,7 +8,11 @@ import pytest
 from scipy.stats import multivariate_normal
 
 from gp_active_mcmc.verification.design import build_initial_surrogate
-from gp_active_mcmc.verification.harness import _chain_starts, run_convergence_driven_comparison
+from gp_active_mcmc.verification.harness import (
+    _chain_starts,
+    run_convergence_driven_comparison,
+    run_hf_only_reference,
+)
 from gp_active_mcmc.verification.methods import (
     _advance_adaptive_phase,
     _begin_adaptive_phase,
@@ -214,3 +218,32 @@ def test_chain_starts_differ_by_default_and_accept_explicit_points() -> None:
     np.testing.assert_array_equal(_chain_starts(problem, starts[0], n_chains=2, seed_base=0), starts[[0, 0]])
     with pytest.raises(ValueError, match="one row per chain"):
         _chain_starts(problem, starts, n_chains=2, seed_base=0)
+
+
+def test_interrupted_hf_reference_continues_exactly(tmp_path, monkeypatch) -> None:
+    """A run killed between rounds gives the same chains as one that was never stopped."""
+    from gp_active_mcmc.verification import rounds
+
+    config = ConvergenceConfig(chunk_size=20, max_total_coarse_evals=120, rhat_threshold=1.0, burn_in_fraction=0.1)
+    problem = _make_problem()
+    problem.hf_forward = lambda theta: _hf_forward(theta)  # plain pickle cannot store this one
+    run = lambda **kw: run_hf_only_reference(problem, n_chains=2, convergence=config, seed_base=5, **kw)
+    _, whole = run()
+
+    file, calls, check = tmp_path / "run.partial", [], rounds._check_round_convergence
+    monkeypatch.setattr(rounds, "_SAVE_EVERY", 0.0)
+
+    def killed_in_round_4(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 4:
+            raise KeyboardInterrupt
+        return check(*args, **kwargs)
+
+    monkeypatch.setattr(rounds, "_check_round_convergence", killed_in_round_4)
+    with pytest.raises(KeyboardInterrupt):
+        run(checkpoint=file)
+    monkeypatch.setattr(rounds, "_check_round_convergence", check)
+    summary, resumed = run(checkpoint=file)
+    assert summary["rounds_run"] == 6
+    for a, b in zip(whole, resumed, strict=True):
+        np.testing.assert_array_equal(a.samples, b.samples)

@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import os
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 import joblib
 import numpy as np
 import tinyDA as tda
+from joblib.externals import cloudpickle  # type: ignore[import-untyped]
 from numpy.typing import NDArray
 
 from gp_active_mcmc.inference import MCMCChain, sample_active_chain
@@ -93,6 +97,19 @@ def _concat_chain_blocks(blocks: list[MCMCChain]) -> MCMCChain:
     used_hf_parts = [_used_hf(blocks[0])] + [_used_hf(b)[1:] for b in blocks[1:]]
     used_hf = np.concatenate(used_hf_parts)
     return MCMCChain.from_arrays(samples=samples, used_hf=used_hf)
+
+
+# Seconds between two saves of an unfinished run.
+_SAVE_EVERY = 60.0
+
+
+def _save_progress(path: Path, progress: dict[str, Any]) -> None:
+    """Write to a second file and swap it in, so a job killed while saving loses nothing."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    new = path.with_name(path.name + ".new")
+    # cloudpickle, as for joblib's workers: a forward model may be a function defined in a function.
+    new.write_bytes(cloudpickle.dumps(progress))
+    os.replace(new, path)
 
 
 def _validate_round_run_inputs(
@@ -196,8 +213,13 @@ def run_until_rhat_converged(
     label: str | None = None,
     verbose: bool = True,
     post_round_hook: Callable[[list[_ChunkState], list[int]], tuple[list[_ChunkState], list[int]]] | None = None,
+    checkpoint: Path | None = None,
 ) -> dict[str, Any]:
     """Runs `len(init_fns)` independent replicate chains.
+
+    With `checkpoint`, an unfinished run is saved to that file about once a minute, between
+    rounds, and a later call with the same chains continues from it exactly. The caller deletes
+    the file once it has stored the finished run.
     """
     _validate_round_run_inputs(
         init_fns,
@@ -213,6 +235,15 @@ def run_until_rhat_converged(
     hf_evals_per_chain = [0] * n_chains
     rounds_run = 0
     stable_streak = 0
+
+    key = (config.chunk_size, param_names, [np.asarray(s.theta_current).tolist() for s in states])
+    if checkpoint is not None and checkpoint.exists():
+        saved = cloudpickle.loads(checkpoint.read_bytes())
+        if saved["key"] != key:
+            raise ValueError(f"{checkpoint} belongs to other chains or settings. Move it away to start again.")
+        states, blocks, coarse_evals_per_chain, hf_evals_per_chain, rounds_run, stable_streak = saved["progress"]
+        print(f"  [{label}] continuing after round {rounds_run}", flush=True)
+    last_save = time.monotonic()
 
     # Sequential by default: loky's process backend can fail where semaphore queries
     # are blocked. Callers can still opt into n_jobs > 1 with an explicit backend.
@@ -263,6 +294,11 @@ def run_until_rhat_converged(
                     conv=conv,
                     final=final,
                 )
+
+            if checkpoint is not None and not final and time.monotonic() - last_save >= _SAVE_EVERY:
+                progress = (states, blocks, coarse_evals_per_chain, hf_evals_per_chain, rounds_run, stable_streak)
+                _save_progress(checkpoint, {"key": key, "progress": progress})
+                last_save = time.monotonic()
 
             if final:
                 return {

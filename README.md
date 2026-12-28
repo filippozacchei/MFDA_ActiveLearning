@@ -94,6 +94,7 @@ python examples/toy_problem/run_forward_toy.py
 
 | Part | What it runs |
 |---|---|
+| 0 | check: builds the meshes, compiles the solver and times one HF solve per problem |
 | 1 | HF-only reference, needed by parts 2 and 3 |
 | 2 | training study: surrogate error against the number of HF solves |
 | 3 | sampling study: HF solves until the chains have converged |
@@ -101,14 +102,14 @@ python examples/toy_problem/run_forward_toy.py
 
 ```bash
 cd examples
-./run_part.sh ode 1            # problems 0 to 9
+./run_part.sh ode 1            # problems 0 to 24
 ./run_part.sh ode 3 0 1 2      # problems 0, 1 and 2 only
 JOBS=5 ./run_part.sh ns 1 0    # one problem, five processes
 ```
 
 All settings are in `examples/study_common.py` and are the same for every case. Each problem has its
 own results file, so different problems can run as separate jobs. Finished work is skipped when a
-part is started again. `ns` and `lv` need the environment in `examples/navier_stokes/environment.yml`.
+part is started again, and part 1 also continues an unfinished problem from its last save. `ns` and `lv` need the environment in `examples/navier_stokes/environment.yml`.
 
 ---
 

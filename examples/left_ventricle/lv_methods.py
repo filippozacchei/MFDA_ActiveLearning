@@ -19,15 +19,14 @@ RESULTS_DIR = Path(__file__).parent / "results"
 #          endocardial fibre angle [deg], epicardial fibre angle [deg], log b_f/8)
 PARAM_NAMES = ("log_C", "log_scar", "scar_angle", "scar_height", "log_radius", "fibre_endo", "fibre_epi", "log_bf")
 # The scar position prior stands for an approximate location from contrast MRI: about 17 deg and
-# 0.1 of the height. Its centre is one standard deviation off the true position on purpose.
+# 0.1 of the height.
 PRIOR_MEAN = np.array([0.0, 1.0, 1.0, 0.4, 0.0, 60.0, -60.0, 0.0])
 PRIOR_STD = np.array([0.3, 0.5, 0.3, 0.1, 0.25, 8.0, 8.0, 0.25])
-THETA_TRUE = np.array([0.1, 1.4, 0.7, 0.5, 0.1, 54.0, -66.0, 0.15])
 
 SIGMA_OBS = 0.5  # mm
 KERNEL, GAMMA_THRESHOLD = "matern52", 0.1 * SIGMA_OBS
 N_INIT, MAX_SUBCHAIN = 25, 100  # as in the other cases
-H_INFERENCE, H_DATA = 9.0, 5.5  # data come from a finer mesh, avoiding an inverse crime
+MESH_SIZE, DATA_MESH_SIZE = 5.5, 4.0  # [mm]; data come from a finer mesh, avoiding an inverse crime
 
 
 def to_tissue(theta: ArrayLike) -> Tissue:
@@ -74,7 +73,7 @@ def _solver(h: float) -> LeftVentricle:
 class HFForward:
     """Picklable theta -> y; `memo` lets a design solved in parallel be reused serially."""
 
-    h: float = H_INFERENCE
+    h: float = MESH_SIZE
     memo: dict[bytes, FloatArray] = field(default_factory=dict)
 
     def __call__(self, theta: ArrayLike) -> FloatArray:
@@ -96,7 +95,9 @@ class Problem:
 
 
 def build_problem(*, problem_seed: int = 0, sigma_obs: float = SIGMA_OBS) -> Problem:
-    prior = StifferScarPrior()
-    clean = HFForward(H_DATA)(THETA_TRUE)
-    noise = np.random.default_rng(problem_seed).standard_normal(clean.shape)
-    return Problem(prior, THETA_TRUE.copy(), clean + sigma_obs * noise, sigma_obs, HFForward())
+    """One problem: its own scar and tissue, drawn from the prior, and its own noise."""
+    prior, rng = StifferScarPrior(), np.random.default_rng(problem_seed)
+    theta_true = prior.rvs(random_state=rng)
+    clean = HFForward(DATA_MESH_SIZE)(theta_true)
+    noise = rng.standard_normal(clean.shape)
+    return Problem(prior, theta_true, clean + sigma_obs * noise, sigma_obs, HFForward())

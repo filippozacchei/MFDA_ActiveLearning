@@ -87,7 +87,7 @@ def solve_all(problem: Any, X: Any, n_jobs: int = 1) -> np.ndarray:
 def study_parser(doc: str | None) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=doc, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--case", choices=list(CASES), default="toy_problem")
-    parser.add_argument("--seeds", type=int, nargs="+", default=list(range(10)), help="Problems to run (default 0 to 9).")
+    parser.add_argument("--seeds", type=int, nargs="+", default=list(range(25)), help="Problems to run (default 0 to 24).")
     parser.add_argument("--n-jobs", type=int, default=1, help="Processes: chains or HF solves in parallel.")
     return parser
 

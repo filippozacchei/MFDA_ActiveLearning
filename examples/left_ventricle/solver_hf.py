@@ -13,6 +13,7 @@ which biased displacements by up to 1.6 mm in testing.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -111,7 +112,9 @@ def _tet_mesh(h: float) -> tuple[FloatArray, NDArray[np.int64]]:
     x = xyz.reshape(-1, 3)[[index[int(t)] for t in used]]
     cells = cells.reshape(-1, 4).astype(np.int64)
     CACHE_DIR.mkdir(exist_ok=True)
-    np.savez(path, x=x, cells=cells)
+    new = path.with_name(f"{path.stem}_{os.getpid()}.npz")  # several jobs may build it at once
+    np.savez(new, x=x, cells=cells)
+    os.replace(new, path)
     return x, cells
 
 
