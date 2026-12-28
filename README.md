@@ -98,7 +98,7 @@ python examples/toy_problem/run_forward_toy.py
 | 1 | HF-only reference, needed by parts 2 and 3 |
 | 2 | training study: surrogate error against the number of HF solves |
 | 3 | sampling study: HF solves until the chains have converged, for this method, Latin hypercube training and Riccius et al. (one surrogate per chain as published, and with a shared one) |
-| 4 | figures and table |
+| 4 | figures and table; `plot_studies.py --posterior-seeds 2 13` chooses the problems whose posteriors are drawn |
 
 ```bash
 cd examples
@@ -109,7 +109,8 @@ JOBS=5 ./run_part.sh ns 1 0    # one problem, five processes
 
 All settings are in `examples/study_common.py` and are the same for every case. Each problem has its
 own results file, so different problems can run as separate jobs. Finished work is skipped when a
-part is started again, and part 1 also continues an unfinished problem from its last save. `ns` and `lv` need the environment in `examples/navier_stokes/environment.yml`.
+part is started again, and part 1 also continues an unfinished problem from its last save. Part 3 also keeps the posterior
+samples of every run, in `results/sampling/seed_<problem>_<method>.npz`. `ns` and `lv` need the environment in `examples/navier_stokes/environment.yml`.
 
 ---
 

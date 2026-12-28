@@ -11,14 +11,20 @@ from typing import Any
 
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.patches import Ellipse
+from matplotlib.lines import Line2D
+from matplotlib.patches import Ellipse, Patch
 from matplotlib.ticker import NullFormatter, ScalarFormatter
-from study_common import CASES, hf_posteriors, latin_hypercube, load_case, load_rows
+from scipy.stats import gaussian_kde
+from study_common import CASES, hf_posteriors, latin_hypercube, load_case, load_rows, samples_file
 
 STYLE = {  # fixed order and colours in every figure
     "ours": ("Posterior-guided (ours)", "#257de0", "o"),
     "lhs": ("Latin hypercube over the prior", "#00b894", "^"),
     "active": ("Active learning over the prior", "#f47230", "s"),
+}
+POSTERIOR_STYLE = {
+    "riccius_shared": ("Riccius et al., shared surrogate", "#f47230", "-"),
+    "ours": ("Ours", STYLE["ours"][1], "--"),
 }
 INK, MUTED = "#191919", "#666666"
 plt.rcParams.update({
@@ -90,6 +96,71 @@ def plot_points(points: dict[str, np.ndarray], problem: Any, posterior: Any, out
     save(fig, out)
 
 
+def plot_posterior(case: str, seed: int, out: Path, *, n_kde: int = 5_000) -> None:
+    """Posterior of one problem: joint 50% and 95% regions of the first two parameters, then every marginal."""
+    m, rng = load_case(case), np.random.default_rng(0)
+    reference = m.RESULTS_DIR / "reference" / f"seed_{seed}_chains.npz"
+    files = {k: samples_file(case, seed, k) for k in POSTERIOR_STYLE}
+    if missing := [str(f) for f in (reference, *files.values()) if not f.exists()]:
+        print(f"posterior of problem {seed} not drawn, missing: {', '.join(missing)}")
+        return
+    problem = m.build_problem(problem_seed=seed)
+    mean, cov = hf_posteriors(case)[seed]
+    x: dict[str, np.ndarray] = {}
+    with np.load(reference) as chains:
+        x["hf"] = np.concatenate([chains[k][len(chains[k]) // 10:] for k in chains.files])
+    for k, file in files.items():
+        with np.load(file) as chains:
+            x[k] = np.concatenate([chains[c] for c in chains.files])
+        print(f"problem {seed}, {k}: mean off by", ((x[k].mean(0) - mean) / np.sqrt(np.diag(cov))).round(2), "posterior sd")
+    ends = np.concatenate([np.quantile(v, [0.001, 0.999], axis=0) for v in x.values()])
+    lo, hi = ends.min(0), ends.max(0)
+    lo, hi = lo - 0.12 * (hi - lo), hi + 0.12 * (hi - lo)
+    kde = {k: v[rng.choice(len(v), min(len(v), n_kde), replace=False)] for k, v in x.items()}
+
+    names, d = problem.param_names, len(mean)
+    columns = min(4, d + 1)
+    n_rows = -(-(d + 1) // columns)
+    fig, axes = plt.subplots(n_rows, columns, figsize=(3.6 * columns, 3.3 * n_rows + 0.5), layout="constrained", squeeze=False)
+    joint, *marginals = axes.flat
+    gx, gy = np.meshgrid(np.linspace(lo[0], hi[0], 100), np.linspace(lo[1], hi[1], 100))
+    for k, v in kde.items():
+        density = gaussian_kde(v[:, :2].T)
+        z = density(np.array([gx.ravel(), gy.ravel()])).reshape(gx.shape)
+        levels = np.quantile(density(v[:2_000, :2].T), [0.05, 0.5])
+        if k == "hf":
+            joint.contourf(gx, gy, z, [*levels, 1.01 * z.max()], colors=["#dcdcdc", "#b8b8b8"])
+        else:
+            joint.contour(gx, gy, z, levels, colors=POSTERIOR_STYLE[k][1], linestyles=POSTERIOR_STYLE[k][2], linewidths=1.8)
+    joint.plot(*problem.theta_true[:2], marker="x", ms=8, mew=2, color=INK, ls="none")
+    joint.set(xlabel=names[0], ylabel=names[1])
+    joint.set_title(f"Problem {seed}: 50% and 95% regions", fontsize=10, loc="left")
+    for j, ax in enumerate(marginals[:d]):
+        grid = np.linspace(lo[j], hi[j], 300)
+        for k, v in kde.items():
+            q = gaussian_kde(v[:, j])(grid)
+            if k == "hf":
+                ax.fill_between(grid, q, color="#cfcfcf", lw=0)
+            else:
+                ax.plot(grid, q, color=POSTERIOR_STYLE[k][1], ls=POSTERIOR_STYLE[k][2], lw=2)
+        ax.axvline(problem.theta_true[j], color=INK, lw=1, ls=":")
+        ax.set(xlabel=names[j], xlim=(lo[j], hi[j]), yticks=[])
+        ax.set_ylim(0)
+        ax.locator_params(axis="x", nbins=5)
+        ax.spines["left"].set_visible(False)
+    for ax in marginals[d:]:
+        ax.set_visible(False)
+    fig.legend(
+        handles=[
+            Patch(color="#b8b8b8", label="HF-only reference"),
+            *(Line2D([], [], color=color, ls=ls, lw=2, label=label) for label, color, ls in POSTERIOR_STYLE.values()),
+            Line2D([], [], color=INK, marker="x", ls=":", lw=1, label="True parameters"),
+        ],
+        loc="outside upper center", ncols=4,
+    )
+    save(fig, out)
+
+
 def print_table(rows: list[dict[str, Any]]) -> None:
     """Medians over the problems; the totals of runs that did not converge are what they had spent."""
     print(f"{'method':<15}{'converged':>11}{'training':>10}{'sampling':>10}{'total':>8}{'accepted':>10}{'W2 to HF-only':>15}")
@@ -108,6 +179,7 @@ def main() -> None:
     parser.add_argument("--case", choices=list(CASES), default="toy_problem")
     parser.add_argument("--seed", type=int, default=5, help="Problem shown in the figure of the training points.")
     parser.add_argument("--n-points", type=int, default=300, help="Solves per method in that figure.")
+    parser.add_argument("--posterior-seeds", type=int, nargs="*", default=[2, 13], help="Problems whose posteriors are drawn.")
     args = parser.parse_args()
     m = load_case(args.case)
     if curves := load_rows(args.case, "training"):
@@ -121,6 +193,8 @@ def main() -> None:
             {k: chosen[k][:size] for k in STYLE if k in chosen}, problem, hf_posteriors(args.case)[args.seed],
             m.RESULTS_DIR / "figures" / "training_points",
         )
+    for seed in args.posterior_seeds:
+        plot_posterior(args.case, seed, m.RESULTS_DIR / "figures" / f"posterior_{seed}")
     if hf := load_rows(args.case, "reference"):
         print(f"HF-only: {sum(r['converged'] for r in hf)} of {len(hf)} converged, median {np.median([r['hf_total'] for r in hf]):.0f} solves")
     if sampled := load_rows(args.case, "sampling"):

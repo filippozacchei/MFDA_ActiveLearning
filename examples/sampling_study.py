@@ -41,6 +41,7 @@ from study_common import (
     load_case,
     load_rows,
     loglike_error,
+    save_samples,
     solve_all,
     study_parser,
     train_ours,
@@ -70,7 +71,8 @@ def sharing(common: PODGPSurrogate) -> Any:
     return share
 
 
-def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jobs: int) -> dict[str, Any]:
+def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jobs: int) -> tuple[dict[str, Any], list[np.ndarray]]:
+    """Returns the row of results, and the posterior samples of every chain without the burn-in."""
     m, t0, share = load_case(case), time.time(), None
     problem = m.build_problem(problem_seed=seed)
     with open(os.devnull, "w") as null, contextlib.redirect_stdout(null):
@@ -112,7 +114,8 @@ def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jo
             ),
             post_round_hook=share,
         )
-    samples = np.concatenate([c.samples[run["burn_in"] or 0:] for c in run["chains"]])
+    chains = [np.asarray(c.samples[run["burn_in"] or 0:]) for c in run["chains"]]
+    samples = np.concatenate(chains)
     mean, cov = samples.mean(0), np.cov(samples.T)
     # Error of each final surrogate on points of the HF-only posterior.
     test = np.random.default_rng(seed).multivariate_normal(*posterior, size=n_test)
@@ -125,7 +128,7 @@ def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jo
     else:
         models = [s.model for s in states]
         hf_sampling = sum(int(np.sum(c.extras.used_hf)) for c in run["chains"])
-    return {
+    row = {
         "seed": seed, "method": method, "converged": bool(run["converged"]),
         "hf_training": hf_training, "hf_sampling": hf_sampling, "hf_total": hf_training + hf_sampling,
         **training, "subchain": [s.subsampling_rate for s in states],
@@ -138,6 +141,7 @@ def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jo
         "w2_to_hf_only": float(gaussian_wasserstein2(mean, cov, *posterior)),
         "posterior_mean": mean.tolist(), "posterior_cov": cov.tolist(), "wall_s": time.time() - t0,
     }
+    return row, chains
 
 
 def main() -> None:
@@ -152,7 +156,8 @@ def main() -> None:
     for seed in args.seeds:
         for method in args.methods:
             if (seed, method) not in done:
-                row = run_one(args.case, seed, method, posteriors[seed], args.n_test, args.n_jobs)
+                row, chains = run_one(args.case, seed, method, posteriors[seed], args.n_test, args.n_jobs)
+                save_samples(args.case, seed, method, chains)  # first, so that every row has its samples
                 add_row(args.case, "sampling", row)
                 print({k: v for k, v in row.items() if not k.startswith("posterior")}, flush=True)
 

@@ -71,6 +71,20 @@ def add_row(case: str, study: str, row: dict[str, Any]) -> None:
         f.write(json.dumps(row) + "\n")
 
 
+def samples_file(case: str, seed: int, method: str) -> Path:
+    return load_case(case).RESULTS_DIR / "sampling" / f"seed_{seed}_{method}.npz"
+
+
+def save_samples(case: str, seed: int, method: str, chains: list[np.ndarray]) -> None:
+    """Posterior samples of every chain of the sampling study, without the burn-in."""
+    file = samples_file(case, seed, method)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    partial = file.with_suffix(".partial")
+    with open(partial, "wb") as f:
+        np.savez_compressed(f, **{f"chain_{i}": x for i, x in enumerate(chains)})
+    partial.replace(file)  # never leaves a half-written file
+
+
 def hf_posteriors(case: str) -> dict[int, tuple[np.ndarray, np.ndarray]]:
     """Mean and covariance of the HF-only posterior of every problem solved by `reference_study.py`."""
     mesh_size = getattr(load_case(case), "MESH_SIZE", None)
