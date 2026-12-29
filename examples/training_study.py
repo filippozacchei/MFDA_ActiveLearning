@@ -7,7 +7,7 @@ The methods differ only in where they put their training points:
   subchain, and at any step at which the surrogate's own predicted error exceeds
   `study_common.hf_threshold`. After training has ended, the production chain goes on proposing
   points, so that every curve reaches the same size;
-- `lhs`: a new Latin hypercube over the prior for every size, repeated `--lhs-repeats` times;
+- `lhs`: a new Latin hypercube over the prior for every size;
 - `active`: active learning over the prior, adding the candidate with the largest predictive
   variance times prior density.
 
@@ -156,7 +156,7 @@ def main() -> None:
     parser = study_parser(__doc__)
     parser.add_argument("--methods", nargs="+", choices=METHODS, default=list(METHODS))
     parser.add_argument("--max-size", type=int, default=SIZES[-1])
-    parser.add_argument("--lhs-repeats", type=int, default=5)
+    parser.add_argument("--lhs-repeats", type=int, default=1, help="Designs per size and problem.")
     parser.add_argument("--mode-tol", type=float, default=1e-4, help="RMSE of the discarded POD part, over the noise.")
     parser.add_argument("--n-test", type=int, default=100, help="Posterior points on which the error is measured.")
     parser.add_argument("--max-memory-gb", type=float, default=8.0, help="Limit while active learning runs.")
