@@ -442,7 +442,9 @@ def sample_adaptive_active_chain(
         if subchain_nominal <= 0:
             raise ValueError("adaptive.state.subchain_length must be positive.")
         # A chunk holds at least one whole subchain, so chunk_size never caps its length.
-        coarse_budget = min(max(config.chunk_size, subchain_nominal), remaining)
+        # With deferred updates it holds exactly one: the surrogate changes after every subchain.
+        deferred = bool(getattr(model, "defer_updates", False))
+        coarse_budget = min(subchain_nominal if deferred else max(config.chunk_size, subchain_nominal), remaining)
 
         subsampling_rate = min(subchain_nominal, coarse_budget)
 
@@ -467,11 +469,18 @@ def sample_adaptive_active_chain(
         blocks.append(theta_block)
 
         used_hf_all = _extract_used_hf(model)
+        if deferred:  # skip the flag of the subchain's starting point, which is not in the block
+            used_hf_cursor = used_hf_all.shape[0] - theta_block.shape[0]
         used_hf_block = used_hf_all[used_hf_cursor : used_hf_cursor + theta_block.shape[0]]
         used_hf_cursor += theta_block.shape[0]
         used_hf_blocks.append(used_hf_block)
 
         theta_current = theta_block[-1]
+        if deferred:  # continue from the state after the HF correction, not from its proposal
+            theta_current = extract_samples(chain=chain_obj, chain_key=chain_key.replace("coarse", "fine"))[-1]
+            model.apply_deferred_updates()
+            if getattr(proposal_work, "defer_adaptation", False):
+                proposal_work.apply_deferred_adaptation()
         coarse_done += int(iterations) * int(subsampling_rate)
 
         if stop_check is not None and stop_check():
@@ -496,6 +505,7 @@ def sample_adaptive_active_chain(
             "chunk_size": int(config.chunk_size),
             "n_chains": 1,
             "store_coarse_chain": bool(store_coarse_chain),
+            "final_state": theta_current,
         },
     )
 

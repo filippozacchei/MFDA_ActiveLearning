@@ -249,6 +249,9 @@ _ADAPT_ROUND = 500
 
 
 def _adapt_one_round(phase: _AdaptivePhase, max_coarse_evals: int, steps: int = _ADAPT_ROUND) -> _AdaptivePhase:
+    if phase.model.defer_updates:  # a chunk is one subchain, of any length: end the round by its steps
+        end = min(max_coarse_evals, phase.coarse_evals_used + steps)
+        return _advance_adaptive_phase(phase, max_coarse_evals=end, stop_check=lambda: False)
     chunk_size = min(steps, max(100, phase.hook.state.subchain_length))
     chunks = iter(range(1, steps // chunk_size + 1))
     return _advance_adaptive_phase(

@@ -50,6 +50,14 @@ LEARNING = OnlineLearningConfig(
 )
 
 
+# Every subchain has a fixed surrogate ("HF if uncertain, GP otherwise"), length and proposal. The
+# length is doubled or halved by an average of the errors with a memory of `PATIENCE` HF corrections.
+EXACT: dict[str, Any] = {
+    "defer_updates": True, "hf_when_uncertain": True, "defer_proposal": True,
+    "error_memory": 1.0 - 1.0 / PATIENCE,
+}
+
+
 def load_case(case: str) -> Any:
     folder = str(Path(__file__).resolve().parent / case)
     if folder not in sys.path:
@@ -154,12 +162,14 @@ def chain_starts(problem: Any, seed: int) -> np.ndarray:
     return _chain_starts(problem, None, n_chains=N_CHAINS, seed_base=seed * SEED_STRIDE)
 
 
-def train_ours(m: Any, problem: Any, seed: int, surrogate: PODGPSurrogate, *, n_jobs: int = 1, share: bool = True) -> list[Any]:
+def train_ours(m: Any, problem: Any, seed: int, surrogate: PODGPSurrogate, *, n_jobs: int = 1, share: bool = True, exact: bool = False) -> list[Any]:
     """Posterior-guided training of the common surrogate or, without `share`, of one surrogate per
-    chain. Returns one (production state, summary, training chain) per chain."""
+    chain. With `exact`, nothing changes inside a subchain (`EXACT`). Returns one (production state,
+    summary, training chain) per chain."""
+    learning = replace(LEARNING, share_every=LEARNING.share_every if share else None, **(EXACT if exact else {}))
     return _init_adaptive_stm_production_states_independent(
         problem, surrogate=surrogate, gamma_threshold=hf_threshold(problem), max_adapt_coarse_evals=MAX_ADAPT,
         seed_base=seed * SEED_STRIDE + methods._SEED_OFFSETS["adaptive_stm"], n_chains=N_CHAINS,
-        theta0=chain_starts(problem, seed), online_learning=LEARNING if share else replace(LEARNING, share_every=None), max_subchain=MAX_SUBCHAIN, n_jobs=n_jobs,
+        theta0=chain_starts(problem, seed), online_learning=learning, max_subchain=MAX_SUBCHAIN, n_jobs=n_jobs,
         parallel_backend=None,
     )

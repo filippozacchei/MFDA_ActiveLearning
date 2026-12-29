@@ -551,15 +551,21 @@ def _begin_adaptive_phase(
         grow_factor=2.0,
         shrink_factor=0.5,
         patience=online_learning.patience,
+        error_memory=online_learning.error_memory,
+        length_from_error=online_learning.length_from_error,
     )
-    hook = AdaptiveSubchain(state=AdaptiveSubchainState(subchain_length=10), control=control)
+    first_length = control.min_subchain if control.length_from_error else 10
+    hook = AdaptiveSubchain(state=AdaptiveSubchainState(subchain_length=first_length), control=control)
     model = ActiveMCMCModel(
         lf_model=_surrogate_for_online_learning(surrogate, online_learning, sigma_obs=problem.sigma_obs),
         hf_model=problem.hf_forward,
         gamma_threshold=gamma_threshold,
         adaptive=hook,
+        defer_updates=online_learning.defer_updates,
+        hf_when_uncertain=online_learning.hf_when_uncertain,
     )
     proposal = make_proposal(problem)
+    proposal.defer_adaptation = online_learning.defer_proposal
     rng = set_seed(seed)
     if theta0 is None:
         theta0 = np.asarray(problem.prior.rvs(random_state=rng), dtype=float)
@@ -595,7 +601,7 @@ def _advance_adaptive_phase(
         phase.rng_state = np.random.get_state()
     phase.samples.append(result.chain.samples)
     phase.used_hf.append(np.asarray(result.chain.extras.used_hf, dtype=bool))
-    phase.theta_current = result.chain.samples[-1]
+    phase.theta_current = result.metadata["final_state"]
     phase.coarse_evals_used += int(result.metadata["coarse_evals_used"])
     phase.n_hf += cast(PODGPSurrogate, phase.model.lf_model).gp.n_train - n_trained
     return phase
@@ -606,7 +612,8 @@ def _finish_adaptive_phase(
 ) -> tuple[_ChunkState, dict[str, Any], MCMCChain]:
     """Freezes the surrogate and returns the chunk-ready production state."""
     chain = phase.chain()
-    frozen_rate = int(phase.hook.state.subchain_length)
+    control = phase.hook.control
+    frozen_rate = int(control.max_subchain if control.length_from_error else phase.hook.state.subchain_length)
     adapt_meta = {
         "n_adapt_samples": int(chain.n_steps),
         "adapt_coarse_evals_used": phase.coarse_evals_used,

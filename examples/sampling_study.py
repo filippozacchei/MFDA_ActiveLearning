@@ -66,7 +66,7 @@ from gp_active_mcmc.verification.rounds import ConvergenceConfig, run_until_rhat
 
 LHS_SIZES = (50, 100, 200, 400)
 DEFAULT_METHODS = ("ours_separate", "riccius", "riccius_loglike", *(f"lhs_{n}" for n in LHS_SIZES))
-METHODS = (*DEFAULT_METHODS, "ours", "riccius_shared")
+METHODS = (*DEFAULT_METHODS, "ours_exact", "ours", "riccius_shared")
 
 
 def after_round(common: PODGPSurrogate | None, n_initial: int) -> Any:
@@ -98,7 +98,7 @@ def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jo
         print(f"problem {seed}, {method}, {study_common.N_INIT} initial solves, started {time.strftime('%H:%M:%S')}")
         if method.startswith("ours"):
             surrogate, X, _ = initial_design(m, problem, seed)
-            trained = train_ours(m, problem, seed, surrogate, n_jobs=n_jobs, share=method == "ours")
+            trained = train_ours(m, problem, seed, surrogate, n_jobs=n_jobs, share=method == "ours", exact=method == "ours_exact")
             states, metas = [t[0] for t in trained], [t[1] for t in trained]
             hf_training = len(X) + sum(meta["n_hf"] for meta in metas)
             training = {

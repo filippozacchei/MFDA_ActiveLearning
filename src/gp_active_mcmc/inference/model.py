@@ -240,6 +240,18 @@ class ActiveMCMCModel:
         the DA correction step, it just stops teaching the surrogate. Use
         [`freeze`][gp_active_mcmc.inference.model.ActiveMCMCModel.freeze] to obtain a frozen
         copy of an adapted model rather than setting this by hand.
+    defer_updates
+        If True, the surrogate stays fixed during a subchain, so that its HF correction compares
+        two values of the same surrogate. `coarse` then always returns the surrogate prediction and
+        only notes the points above the uncertainty threshold, `fine` notes its HF solve, and
+        [`apply_deferred_updates`][gp_active_mcmc.inference.model.ActiveMCMCModel.apply_deferred_updates],
+        which the sampler calls after every subchain, does the updates. The flags in `log` then
+        show the HF corrections only.
+    hf_when_uncertain
+        With `defer_updates`: `coarse` solves the HF model at the points above the threshold and
+        returns that solve, as without `defer_updates`, but the surrogate still waits for the end
+        of the subchain. The coarse model "HF if uncertain, surrogate otherwise" is then the same
+        during the whole subchain. Without it, such points get the surrogate's uncertain prediction.
 
     Returns and types
     -----------------
@@ -267,6 +279,8 @@ class ActiveMCMCModel:
     log: EvaluationLog = field(default_factory=EvaluationLog)
     adaptive: AdaptiveHook | None = None
     frozen: bool = False
+    defer_updates: bool = False
+    hf_when_uncertain: bool = False
 
     # Memoizes the most recent `coarse`/`fine` call so a repeat at the identical `theta`
     # can skip real work instead of redoing it -- see the guards inside `coarse`/`fine`
@@ -278,6 +292,11 @@ class ActiveMCMCModel:
     _last_coarse_output: FloatArray | CoarseOutput | None = field(default=None, repr=False, compare=False)
     _last_fine_theta: FloatArray | None = field(default=None, repr=False, compare=False)
     _last_fine_output: FloatArray | None = field(default=None, repr=False, compare=False)
+    # For `defer_updates`: HF solves and uncertain points of the current subchain, and the last two
+    # HF solves. The next subchain starts from one of those two (proposal accepted or rejected).
+    _solved: list[tuple[FloatArray, FloatArray]] = field(default_factory=list, repr=False, compare=False)
+    _uncertain: list[FloatArray] = field(default_factory=list, repr=False, compare=False)
+    _recent_hf: list[tuple[FloatArray, FloatArray]] = field(default_factory=list, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.gamma_threshold < 0.0:
@@ -376,7 +395,17 @@ class ActiveMCMCModel:
             return out
 
         avg_var = float(np.mean(var))
-        if avg_var > self.gamma_threshold**2:
+        if avg_var > self.gamma_threshold**2 and self.defer_updates and self.hf_when_uncertain:
+            known = next((y for t, y in self._recent_hf if np.array_equal(t, th)), None)
+            if known is None:
+                known = _as_1d_float(self.hf_model(th), name="y_hf")
+                self._solved.append((th.copy(), known))
+            self.log.append(True)
+            self._last_coarse_theta, self._last_coarse_output = th.copy(), known
+            return known
+        if avg_var > self.gamma_threshold**2 and self.defer_updates:
+            self._uncertain.append(th.copy())
+        elif avg_var > self.gamma_threshold**2:
             y_hf = _as_1d_float(self.hf_model(th), name="y_hf")
             self.lf_model.update(th, y_hf)
             self.log.append(True)
@@ -419,6 +448,9 @@ class ActiveMCMCModel:
             Adaptive policy notified during fine evaluations (LF-HF discrepancy monitoring).
         """
         th = _as_1d_theta(theta)
+
+        if self.defer_updates and not self.frozen:
+            return self._fine_deferred(th, replace_last=replace_last)
 
         if self._last_fine_theta is not None and np.array_equal(th, self._last_fine_theta):
             # This library's chunked round loops (`rounds.py`'s `_run_chunk`, and
@@ -479,3 +511,39 @@ class ActiveMCMCModel:
             self.log.append(True)
 
         return y_hf
+
+    def _fine_deferred(self, th: FloatArray, *, replace_last: bool) -> FloatArray:
+        """`fine` with `defer_updates`: the surrogate is compared with the HF solve, not updated."""
+        y_hf = next((y for t, y in self._recent_hf if np.array_equal(t, th)), None)
+        if y_hf is None:
+            y_hf = next((y for t, y in self._solved if np.array_equal(t, th)), None)  # by `coarse`
+            if y_hf is None:
+                y_hf = _as_1d_float(self.hf_model(th), name="y_hf")
+                self._solved.append((th.copy(), y_hf))
+            if self.adaptive is not None:  # the surrogate has not learned this point yet
+                lf_mean, _ = self.lf_model.predict(th)
+                self.adaptive.on_fine_call(y_hf=y_hf, y_lf=_as_1d_float(lf_mean, name="lf_mean"))
+        others = [(t, y) for t, y in self._recent_hf if not np.array_equal(t, th)]
+        self._recent_hf = [*others[-1:], (th.copy(), y_hf)]
+        if replace_last:
+            self.log.replace_last(True)
+        else:
+            self.log.append(True)
+        return y_hf
+
+    def apply_deferred_updates(self) -> None:
+        """Update the surrogate with the HF solves of the last subchain, then go through its uncertain
+        points in the order visited and solve those still above the threshold."""
+        known = [t for t, _ in self._recent_hf]
+        for t, y in self._solved:
+            self.lf_model.update(t, y)
+            known.append(t)
+        for t in self._uncertain:
+            if any(np.array_equal(t, k) for k in known):
+                continue
+            _, var = self.lf_model.predict(t)
+            if float(np.mean(var)) > self.gamma_threshold**2:
+                self.lf_model.update(t, _as_1d_float(self.hf_model(t), name="y_hf"))
+                known.append(t)
+        self._solved, self._uncertain = [], []
+        self._last_coarse_theta = self._last_coarse_output = None  # a prediction of the old surrogate

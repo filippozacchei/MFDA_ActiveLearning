@@ -50,6 +50,15 @@ class AdaptiveSubchainControl:
         themselves only fire after `update_every` HF evaluations), `patience` also acts as
         an implicit warm-up: convergence cannot be declared before at least `patience`
         updates have been observed.
+    error_memory
+        None: an update looks at the most recent error only. A value `beta` in (0, 1): it looks at
+        an average of all errors that favours the recent ones,
+        `log E_k = beta * log E_{k-1} + (1 - beta) * log e_k` with `E_1 = e_1`. The logarithm lets
+        it forget the errors of an untrained surrogate, which can be many times the target.
+    length_from_error
+        If True, the length is `max_subchain * min(1, target_error / error)`, rounded down and at
+        least `min_subchain`, and is computed after every HF evaluation. `update_every` then only
+        sets when the error is checked for `patience`; the two factors are not used.
 
     Notes
     -----
@@ -71,6 +80,8 @@ class AdaptiveSubchainControl:
     grow_factor: float = 2.0
     shrink_factor: float = 0.5
     patience: int = 5
+    error_memory: float | None = None
+    length_from_error: bool = False
 
     def __post_init__(self) -> None:
         if self.update_every <= 0:
@@ -87,6 +98,8 @@ class AdaptiveSubchainControl:
             raise ValueError("shrink_factor must be in (0, 1).")
         if self.patience <= 0:
             raise ValueError("patience must be positive.")
+        if self.error_memory is not None and not (0.0 < self.error_memory < 1.0):
+            raise ValueError("error_memory must be in (0, 1).")
 
 
 @dataclass(slots=True)
@@ -190,6 +203,16 @@ class AdaptiveSubchainState:
         rmse = float(np.sqrt(np.mean((lf - hf) ** 2)))
         self.hf_errors.append(rmse)
 
+    def mean_error(self, memory: float | None) -> float:
+        """The error that an update compares with the target (see `error_memory`)."""
+        if memory is None:
+            return float(self.hf_errors[-1])
+        logs = np.log(np.maximum(self.hf_errors, np.finfo(float).tiny))
+        mean = logs[0]
+        for value in logs[1:]:
+            mean = memory * mean + (1.0 - memory) * value
+        return float(np.exp(mean))
+
     def update_subchain(self, control: AdaptiveSubchainControl) -> None:
         """Update the subchain length according to `control`.
 
@@ -203,12 +226,15 @@ class AdaptiveSubchainState:
         control
             Policy hyperparameters controlling update frequency, bounds, and scaling.
         """
+        if control.length_from_error and self.hf_errors:
+            ratio = control.target_error / max(self.mean_error(control.error_memory), 1e-300)
+            self.subchain_length = max(control.min_subchain, int(control.max_subchain * min(1.0, ratio)))
         if self._hf_since_update < control.update_every:
             return
         if not self.hf_errors:
             return
 
-        err = float(self.hf_errors[-1])
+        err = self.mean_error(control.error_memory)
 
         if err > control.target_error:
             new_len = int(np.floor(self.subchain_length * control.shrink_factor))
@@ -218,7 +244,8 @@ class AdaptiveSubchainState:
             self.stable_streak += 1
 
         new_len = max(control.min_subchain, min(control.max_subchain, new_len))
-        self.subchain_length = int(new_len)
+        if not control.length_from_error:
+            self.subchain_length = int(new_len)
 
         self.n_updates += 1
         self._hf_since_update = 0

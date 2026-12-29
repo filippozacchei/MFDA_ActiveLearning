@@ -66,6 +66,17 @@ class OnlineLearningConfig:
     # If set (needs `adapt_rhat`), training is given up, without having converged, at the end of
     # the round in which one surrogate reaches this many HF points, initial ones included.
     max_training_points: int | None = None
+    # If True, `adaptive_stm`'s surrogates change only between subchains, never inside one, so every
+    # HF correction of the training is exact (`ActiveMCMCModel.defer_updates`).
+    defer_updates: bool = False
+    hf_when_uncertain: bool = False  # with `defer_updates`: `ActiveMCMCModel.hf_when_uncertain`
+    # `AdaptiveSubchainControl.error_memory` of `adaptive_stm`: None, or the weight of the past errors.
+    error_memory: float | None = None
+    # `AdaptiveSubchainControl.length_from_error`. The first subchain then has one step, and sampling
+    # uses the longest subchain, whatever the last error was.
+    length_from_error: bool = False
+    # If True, the proposal too changes only between subchains, in the training and in sampling.
+    defer_proposal: bool = False
 
     def __post_init__(self) -> None:
         if self.patience <= 0:

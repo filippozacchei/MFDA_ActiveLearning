@@ -66,6 +66,10 @@ class AdaptiveMetropolisShared(tda.AdaptiveMetropolis):  # type: ignore[misc]
     >>> prop = AdaptiveMetropolisShared(C0=C0, period=100, share_across_deepcopy=False)
     """
 
+    # If True, `adapt` only records the steps, and `apply_deferred_adaptation` adapts to them.
+    # Called between subchains, it keeps the proposal fixed inside every subchain.
+    defer_adaptation: bool = False
+
     def __init__(
         self,
         *args: Any,
@@ -74,6 +78,7 @@ class AdaptiveMetropolisShared(tda.AdaptiveMetropolis):  # type: ignore[misc]
     ) -> None:
         super().__init__(*args, **kwargs)
         self._share_across_deepcopy = bool(share_across_deepcopy)
+        self._deferred: list[dict[str, Any]] = []
 
     def __deepcopy__(self, memo: dict[int, object]) -> AdaptiveMetropolisShared:
         """Deep-copy the proposal according to `share_across_deepcopy`.
@@ -159,6 +164,18 @@ class AdaptiveMetropolisShared(tda.AdaptiveMetropolis):  # type: ignore[misc]
         outcome immediately before calling `adapt`, so `accepted[-1]` is always the
         one new decision this call is reporting).
         """
+        if self.defer_adaptation:
+            self._deferred.append(dict(kwargs, accepted=[bool(kwargs["accepted"][-1])]))
+            return
+        self._adapt_now(**kwargs)
+
+    def apply_deferred_adaptation(self) -> None:
+        """Adapt to the steps recorded since the last call, in order, as `adapt` would have done."""
+        steps, self._deferred = self._deferred, []
+        for step in steps:
+            self._adapt_now(**step)
+
+    def _adapt_now(self, **kwargs: Any) -> None:
         accepted = kwargs.get("accepted")
         if self.adaptive and accepted:
             if not hasattr(self, "_recent_accepted"):

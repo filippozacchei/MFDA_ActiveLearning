@@ -89,6 +89,8 @@ def _run_chunk(state: _ChunkState, chunk_size: int) -> tuple[_ChunkState, MCMCCh
             )
             chain = result.chain
         rng_state = np.random.get_state()
+    if getattr(state.proposal, "defer_adaptation", False):  # a chunk ends with a subchain
+        state.proposal.apply_deferred_adaptation()
 
     if state.rng_state is not None:
         state = replace(state, rng_state=rng_state)
