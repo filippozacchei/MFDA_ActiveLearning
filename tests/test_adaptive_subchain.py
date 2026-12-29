@@ -155,16 +155,3 @@ def test_error_memory_averages_all_errors_and_favours_the_last() -> None:
         state._hf_since_update = 5
         state.update_subchain(control)
         assert state.subchain_length == length
-
-
-def test_length_from_error_needs_no_factors_and_keeps_the_checks() -> None:
-    control = AdaptiveSubchainControl(update_every=5, target_error=0.1, max_subchain=100, patience=2, length_from_error=True)
-    state = AdaptiveSubchainState(subchain_length=1)
-    lengths = []
-    for error in (100.0, 0.2, 0.15, 0.1, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01):
-        state.hf_errors.append(error)
-        state.update_subchain(control)
-        state.step()
-        lengths.append(state.subchain_length)
-    assert lengths[:5] == [1, 50, 66, 100, 100]
-    assert state.n_updates == 2 and state.has_converged(control)

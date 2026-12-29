@@ -10,7 +10,6 @@ import argparse
 import importlib
 import json
 import sys
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -36,9 +35,9 @@ CASES = {"toy_problem": "msd_methods", "navier_stokes": "ns_methods", "left_vent
 TAU = 1.0  # tolerated surrogate error in the log-likelihood
 N_INIT = 25  # initial solves, drawn from the prior; as many as between two refits
 MAX_SUBCHAIN = 100  # most surrogate steps between two HF solves, in training and in sampling
-SHARE_EVERY = 100  # surrogate steps between two exchanges of training points
 POD_REFIT_EVERY = 25  # new solves between two refits of the POD and the GP
 N_CHAINS = 5
+ERROR_MEMORY = 0.8  # the subchain length follows an average of the last errors, about five of them
 ADAPT_RHAT, PATIENCE, MAX_ADAPT = 1.1, 5, 10_000  # end of training; the last is a cap per chain
 MAX_TRAINING_POINTS = 1_000  # per surrogate; a GP with more is too expensive. HF checks in sampling do not count
 RHAT, MIN_ESS, MAX_SAMPLING = 1.01, 400.0, 50_000  # end of sampling, HF-only chains included
@@ -46,16 +45,8 @@ SEED_STRIDE = 10_000  # as in the cases' run.py
 
 LEARNING = OnlineLearningConfig(
     pod_refit_every=POD_REFIT_EVERY, pod_refit_max=None, tau=TAU, patience=PATIENCE, adapt_rhat=ADAPT_RHAT,
-    share_every=SHARE_EVERY, max_training_points=MAX_TRAINING_POINTS,
+    max_training_points=MAX_TRAINING_POINTS, defer_updates=True, error_memory=ERROR_MEMORY,
 )
-
-
-# Every subchain has a fixed surrogate ("HF if uncertain, GP otherwise"), length and proposal. The
-# length is doubled or halved by an average of the errors with a memory of `PATIENCE` HF corrections.
-EXACT: dict[str, Any] = {
-    "defer_updates": True, "hf_when_uncertain": True, "defer_proposal": True,
-    "error_memory": 1.0 - 1.0 / PATIENCE,
-}
 
 
 def load_case(case: str) -> Any:
@@ -162,14 +153,19 @@ def chain_starts(problem: Any, seed: int) -> np.ndarray:
     return _chain_starts(problem, None, n_chains=N_CHAINS, seed_base=seed * SEED_STRIDE)
 
 
-def train_ours(m: Any, problem: Any, seed: int, surrogate: PODGPSurrogate, *, n_jobs: int = 1, share: bool = True, exact: bool = False) -> list[Any]:
-    """Posterior-guided training of the common surrogate or, without `share`, of one surrogate per
-    chain. With `exact`, nothing changes inside a subchain (`EXACT`). Returns one (production state,
-    summary, training chain) per chain."""
-    learning = replace(LEARNING, share_every=LEARNING.share_every if share else None, **(EXACT if exact else {}))
+def train_ours(m: Any, problem: Any, seed: int, surrogate: PODGPSurrogate, *, n_jobs: int = 1) -> list[Any]:
+    """Posterior-guided training of one surrogate per chain, all from the same initial one:
+
+    1. a subchain runs on "HF if the surrogate is uncertain, surrogate otherwise";
+    2. the HF model is solved at its last point, which is accepted or rejected (`fine`);
+    3. only then does the surrogate learn the new solves and the proposal adapt;
+    4. every five corrections, the subchain is doubled or halved according to the surrogate's error.
+
+    It ends when the chains agree (`ADAPT_RHAT`) and the errors have stayed small (`PATIENCE`).
+    Returns one (production state with the frozen surrogate, summary, training chain) per chain."""
     return _init_adaptive_stm_production_states_independent(
         problem, surrogate=surrogate, gamma_threshold=hf_threshold(problem), max_adapt_coarse_evals=MAX_ADAPT,
         seed_base=seed * SEED_STRIDE + methods._SEED_OFFSETS["adaptive_stm"], n_chains=N_CHAINS,
-        theta0=chain_starts(problem, seed), online_learning=learning, max_subchain=MAX_SUBCHAIN, n_jobs=n_jobs,
+        theta0=chain_starts(problem, seed), online_learning=LEARNING, max_subchain=MAX_SUBCHAIN, n_jobs=n_jobs,
         parallel_backend=None,
     )

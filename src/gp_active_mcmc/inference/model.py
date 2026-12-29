@@ -241,17 +241,11 @@ class ActiveMCMCModel:
         [`freeze`][gp_active_mcmc.inference.model.ActiveMCMCModel.freeze] to obtain a frozen
         copy of an adapted model rather than setting this by hand.
     defer_updates
-        If True, the surrogate stays fixed during a subchain, so that its HF correction compares
-        two values of the same surrogate. `coarse` then always returns the surrogate prediction and
-        only notes the points above the uncertainty threshold, `fine` notes its HF solve, and
+        If True, the surrogate stays fixed during a subchain, so that its HF correction compares two
+        values of the same coarse model, "HF if uncertain, surrogate otherwise". `coarse` and `fine`
+        then only keep their HF solves, and
         [`apply_deferred_updates`][gp_active_mcmc.inference.model.ActiveMCMCModel.apply_deferred_updates],
-        which the sampler calls after every subchain, does the updates. The flags in `log` then
-        show the HF corrections only.
-    hf_when_uncertain
-        With `defer_updates`: `coarse` solves the HF model at the points above the threshold and
-        returns that solve, as without `defer_updates`, but the surrogate still waits for the end
-        of the subchain. The coarse model "HF if uncertain, surrogate otherwise" is then the same
-        during the whole subchain. Without it, such points get the surrogate's uncertain prediction.
+        which the sampler calls after every subchain, adds them to the surrogate.
 
     Returns and types
     -----------------
@@ -280,7 +274,6 @@ class ActiveMCMCModel:
     adaptive: AdaptiveHook | None = None
     frozen: bool = False
     defer_updates: bool = False
-    hf_when_uncertain: bool = False
 
     # Memoizes the most recent `coarse`/`fine` call so a repeat at the identical `theta`
     # can skip real work instead of redoing it -- see the guards inside `coarse`/`fine`
@@ -292,10 +285,9 @@ class ActiveMCMCModel:
     _last_coarse_output: FloatArray | CoarseOutput | None = field(default=None, repr=False, compare=False)
     _last_fine_theta: FloatArray | None = field(default=None, repr=False, compare=False)
     _last_fine_output: FloatArray | None = field(default=None, repr=False, compare=False)
-    # For `defer_updates`: HF solves and uncertain points of the current subchain, and the last two
+    # For `defer_updates`: the HF solves of the current subchain, and the last two
     # HF solves. The next subchain starts from one of those two (proposal accepted or rejected).
     _solved: list[tuple[FloatArray, FloatArray]] = field(default_factory=list, repr=False, compare=False)
-    _uncertain: list[FloatArray] = field(default_factory=list, repr=False, compare=False)
     _recent_hf: list[tuple[FloatArray, FloatArray]] = field(default_factory=list, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -395,7 +387,7 @@ class ActiveMCMCModel:
             return out
 
         avg_var = float(np.mean(var))
-        if avg_var > self.gamma_threshold**2 and self.defer_updates and self.hf_when_uncertain:
+        if avg_var > self.gamma_threshold**2 and self.defer_updates:
             known = next((y for t, y in self._recent_hf if np.array_equal(t, th)), None)
             if known is None:
                 known = _as_1d_float(self.hf_model(th), name="y_hf")
@@ -403,9 +395,7 @@ class ActiveMCMCModel:
             self.log.append(True)
             self._last_coarse_theta, self._last_coarse_output = th.copy(), known
             return known
-        if avg_var > self.gamma_threshold**2 and self.defer_updates:
-            self._uncertain.append(th.copy())
-        elif avg_var > self.gamma_threshold**2:
+        if avg_var > self.gamma_threshold**2:
             y_hf = _as_1d_float(self.hf_model(th), name="y_hf")
             self.lf_model.update(th, y_hf)
             self.log.append(True)
@@ -532,18 +522,8 @@ class ActiveMCMCModel:
         return y_hf
 
     def apply_deferred_updates(self) -> None:
-        """Update the surrogate with the HF solves of the last subchain, then go through its uncertain
-        points in the order visited and solve those still above the threshold."""
-        known = [t for t, _ in self._recent_hf]
+        """Update the surrogate with the HF solves of the last subchain."""
         for t, y in self._solved:
             self.lf_model.update(t, y)
-            known.append(t)
-        for t in self._uncertain:
-            if any(np.array_equal(t, k) for k in known):
-                continue
-            _, var = self.lf_model.predict(t)
-            if float(np.mean(var)) > self.gamma_threshold**2:
-                self.lf_model.update(t, _as_1d_float(self.hf_model(t), name="y_hf"))
-                known.append(t)
-        self._solved, self._uncertain = [], []
+        self._solved = []
         self._last_coarse_theta = self._last_coarse_output = None  # a prediction of the old surrogate

@@ -1,14 +1,12 @@
 """Sampling study: how many HF solves does each method need until its chains have converged?
 
-- `ours_separate`: every chain trains a surrogate of its own, which stops by its own rule and is then frozen;
+- `ours`: every chain trains a surrogate of its own (`study_common.train_ours`), which is then frozen;
 - `riccius_loglike`: the method of Riccius et al. itself, with a GP of the log-likelihood (`riccius.py`);
 - `lhs_N`: a surrogate trained on a Latin hypercube of N points over the prior;
 - `riccius`, shown as "no DA correction": every chain samples a surrogate of its own and trains it
   online: the HF model is called only where the surrogate is uncertain, and nothing corrects the
   posterior. The idea is that of Riccius et al. (2026), but it is not their method: it has our POD-GP,
-  sampler and starts, so that it differs from ours in the correction;
-- `ours` and `riccius_shared`: the same two, but the chains train one common surrogate. They then
-  agree on its error too, which R-hat cannot show, so they only run when asked for with `--methods`.
+  sampler and starts, so that it differs from ours in the correction.
 
 Ours and `lhs_N` sample alike: frozen surrogate, HF correction after every subchain. All methods
 have the same random starts and the same convergence test, and all solves count, training included.
@@ -54,8 +52,6 @@ from study_common import (
     train_ours,
 )
 
-from gp_active_mcmc.surrogates import PODGPSurrogate
-from gp_active_mcmc.verification.harness import _share_points
 from gp_active_mcmc.verification.methods import (
     _SEED_OFFSETS,
     _init_adaptive_surrogate_mcmc_state,
@@ -65,21 +61,15 @@ from gp_active_mcmc.verification.metrics import gaussian_wasserstein2
 from gp_active_mcmc.verification.rounds import ConvergenceConfig, run_until_rhat_converged
 
 LHS_SIZES = (50, 100, 200, 400)
-DEFAULT_METHODS = ("ours_separate", "riccius", "riccius_loglike", *(f"lhs_{n}" for n in LHS_SIZES))
-METHODS = (*DEFAULT_METHODS, "ours_exact", "ours", "riccius_shared")
+METHODS = ("ours", "riccius", "riccius_loglike", *(f"lhs_{n}" for n in LHS_SIZES))
 
 
-def after_round(common: PODGPSurrogate | None, n_initial: int) -> Any:
-    """Counts the training points of every surrogate, for the limit on them. With `common`, it is then
-    trained on the new points of all chains and each chain gets a copy, as in the training of `ours`."""
+def count_points(n_initial: int) -> Any:
+    """Counts the training points of every surrogate after a round, for the limit on them."""
     def hook(states: list[Any], _hf_evals: list[int]) -> tuple[list[Any], list[int]]:
-        known = n_initial if common is None else len(common.X_history)
         sizes = [len(s.model.lf_model.X_history) for s in states]
-        total = known + sum(n - known for n in sizes)
-        if common is not None and known < total < study_common.LEARNING.max_training_points:
-            _share_points(states, common)  # not beyond the limit, where the surrogate gets too large
-        hook.total, hook.largest = total, max(sizes) if common is None else total
-        return states, [hook.largest] * len(states)
+        hook.total, hook.largest = n_initial + sum(n - n_initial for n in sizes), max(sizes)
+        return states, sizes
     return hook
 
 
@@ -96,9 +86,9 @@ def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jo
     live.parent.mkdir(parents=True, exist_ok=True)
     with open(live, "w", buffering=1) as log, contextlib.redirect_stdout(log):
         print(f"problem {seed}, {method}, {study_common.N_INIT} initial solves, started {time.strftime('%H:%M:%S')}")
-        if method.startswith("ours"):
+        if method == "ours":
             surrogate, X, _ = initial_design(m, problem, seed)
-            trained = train_ours(m, problem, seed, surrogate, n_jobs=n_jobs, share=method == "ours", exact=method == "ours_exact")
+            trained = train_ours(m, problem, seed, surrogate, n_jobs=n_jobs)
             states, metas = [t[0] for t in trained], [t[1] for t in trained]
             hf_training = len(X) + sum(meta["n_hf"] for meta in metas)
             training = {
@@ -112,7 +102,7 @@ def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jo
                 problem, X, Y, chain_starts(problem, seed), gamma_v=TAU**2, seed=seed, config=config,
                 max_points=study_common.LEARNING.max_training_points,
             )
-        elif method in ("riccius", "riccius_shared"):
+        elif method == "riccius":
             surrogate, X, _ = initial_design(m, problem, seed)
             hf_training, training = len(X), {}
             states = [
@@ -122,7 +112,7 @@ def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jo
                 )
                 for i, start in enumerate(chain_starts(problem, seed))
             ]
-            hook = after_round(states[0].model.lf_model.copy() if method == "riccius_shared" else None, len(X))
+            hook = count_points(len(X))
         else:
             hf_training, training = int(method.removeprefix("lhs_")), {}
             X = latin_hypercube(problem.prior, hf_training, np.random.default_rng([seed, hf_training, 0]))
@@ -131,7 +121,7 @@ def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jo
                 problem, surrogate=surrogate, theta0=chain_starts(problem, seed),
                 seed_base=seed * SEED_STRIDE + _SEED_OFFSETS["pretrained"], subsampling_rate=MAX_SUBCHAIN,
             )
-        gave_up = method.startswith("ours") and metas[0]["gave_up"]
+        gave_up = method == "ours" and metas[0]["gave_up"]
         if gave_up:  # too many training points: there is no sampling, and the training chains are kept
             run = {"converged": False, "burn_in": 0, "ess_bulk": None, "chains": [t[2] for t in trained], "final_states": states}
         elif states:
@@ -153,7 +143,7 @@ def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jo
         predictions = [gp.predict(np.array(test)) for gp in surrogates]
         hf_values = np.array([riccius.loglike(problem, y) for y in y_hf])
         errors = [hf_values - mean_ for mean_, _ in predictions]
-    elif method.startswith("riccius"):  # every HF solve became a training point
+    elif method == "riccius":  # every HF solve became a training point
         models = [s.model.freeze() for s in run["final_states"]]
         hf_sampling = hook.total - hf_training
         gave_up = not run["converged"] and hook.largest >= study_common.LEARNING.max_training_points
@@ -192,7 +182,7 @@ def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jo
 
 def main() -> None:
     parser = study_parser(__doc__)
-    parser.add_argument("--methods", nargs="+", choices=METHODS, default=list(DEFAULT_METHODS))
+    parser.add_argument("--methods", nargs="+", choices=METHODS, default=list(METHODS))
     parser.add_argument("--n-test", type=int, default=100, help="Posterior points for the surrogate error (not counted).")
     parser.add_argument(
         "--n-init", type=int, default=study_common.N_INIT,

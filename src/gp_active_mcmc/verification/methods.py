@@ -552,20 +552,17 @@ def _begin_adaptive_phase(
         shrink_factor=0.5,
         patience=online_learning.patience,
         error_memory=online_learning.error_memory,
-        length_from_error=online_learning.length_from_error,
     )
-    first_length = control.min_subchain if control.length_from_error else 10
-    hook = AdaptiveSubchain(state=AdaptiveSubchainState(subchain_length=first_length), control=control)
+    hook = AdaptiveSubchain(state=AdaptiveSubchainState(subchain_length=10), control=control)
     model = ActiveMCMCModel(
         lf_model=_surrogate_for_online_learning(surrogate, online_learning, sigma_obs=problem.sigma_obs),
         hf_model=problem.hf_forward,
         gamma_threshold=gamma_threshold,
         adaptive=hook,
         defer_updates=online_learning.defer_updates,
-        hf_when_uncertain=online_learning.hf_when_uncertain,
     )
     proposal = make_proposal(problem)
-    proposal.defer_adaptation = online_learning.defer_proposal
+    proposal.defer_adaptation = online_learning.defer_updates
     rng = set_seed(seed)
     if theta0 is None:
         theta0 = np.asarray(problem.prior.rvs(random_state=rng), dtype=float)
@@ -612,8 +609,7 @@ def _finish_adaptive_phase(
 ) -> tuple[_ChunkState, dict[str, Any], MCMCChain]:
     """Freezes the surrogate and returns the chunk-ready production state."""
     chain = phase.chain()
-    control = phase.hook.control
-    frozen_rate = int(control.max_subchain if control.length_from_error else phase.hook.state.subchain_length)
+    frozen_rate = int(phase.hook.state.subchain_length)
     adapt_meta = {
         "n_adapt_samples": int(chain.n_steps),
         "adapt_coarse_evals_used": phase.coarse_evals_used,

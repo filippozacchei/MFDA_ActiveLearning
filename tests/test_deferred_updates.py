@@ -42,28 +42,26 @@ class Solver:
         return np.array(theta)
 
 
-def test_updates_wait_until_applied_and_skip_points_that_became_certain() -> None:
+def test_solves_wait_until_applied_and_are_not_repeated() -> None:
     lf, hf = Surrogate(reach=0.5), Solver()
     model = ActiveMCMCModel(lf_model=lf, hf_model=hf, gamma_threshold=0.1, defer_updates=True)
 
-    outputs = [model.coarse(np.array([x])) for x in (0.0, 5.0, 5.1, 9.0)]
+    for x in (0.0, 5.0, 9.0):
+        np.testing.assert_array_equal(model.coarse(np.array([x])), [x])  # uncertain: the HF solve
     model.fine(np.array([9.0]))
-    assert all(isinstance(out, CoarseOutput) for out in outputs)
-    assert lf.X == [] and len(hf.calls) == 1
+    assert lf.X == [] and len(hf.calls) == 3
 
     model.apply_deferred_updates()
-    # The HF correction first, then the uncertain points as visited: 5.1 is near 5.0 by then.
-    assert [float(x[0]) for x in lf.X] == [9.0, 0.0, 5.0]
-    assert len(hf.calls) == 3
+    assert [float(x[0]) for x in lf.X] == [0.0, 5.0, 9.0]
+    assert isinstance(model.coarse(np.array([5.1])), CoarseOutput)  # near 5.0, so certain by now
 
 
-@pytest.mark.parametrize("solve", [False, True])
 @pytest.mark.parametrize("length", [1, 7])
-def test_every_correction_uses_one_surrogate_and_rejections_are_kept(monkeypatch: pytest.MonkeyPatch, length: int, solve: bool) -> None:
+def test_every_correction_uses_one_surrogate_and_rejections_are_kept(monkeypatch: pytest.MonkeyPatch, length: int) -> None:
     lf, hf = Surrogate(reach=0.2), Solver()
     control = AdaptiveSubchainControl(update_every=10_000, target_error=0.1, min_subchain=1, max_subchain=50)
     hook = AdaptiveSubchain(state=AdaptiveSubchainState(subchain_length=length), control=control)
-    model = ActiveMCMCModel(lf_model=lf, hf_model=hf, gamma_threshold=0.1, adaptive=hook, defer_updates=True, hf_when_uncertain=solve)
+    model = ActiveMCMCModel(lf_model=lf, hf_model=hf, gamma_threshold=0.1, adaptive=hook, defer_updates=True)
     prior = stats.multivariate_normal(np.zeros(2), np.eye(2))
     data, cov = np.array([0.5, -0.5]), 0.1 * np.eye(2)
     posterior = [
@@ -76,7 +74,7 @@ def test_every_correction_uses_one_surrogate_and_rejections_are_kept(monkeypatch
     def checked_accept(self: DAChain, link: object) -> float:
         for coarse in (self.chain_coarse[-(self.subchain_length + 1)], self.promoted_coarse[-1]):
             mean, var = lf.predict(coarse.parameters)  # today's surrogate
-            expected = coarse.parameters if solve and var.mean() > 0.01 else mean
+            expected = coarse.parameters if var.mean() > 0.01 else mean
             np.testing.assert_array_equal(np.asarray(coarse.model_output), expected)
         checked.append(1)
         return float(accept(self, link))
@@ -100,8 +98,6 @@ def test_every_correction_uses_one_surrogate_and_rejections_are_kept(monkeypatch
     # Every solve is a new training point, and none is repeated.
     assert len(hf.calls) == len(lf.X) == len({tuple(x) for x in lf.X})
     assert result.chain.n_steps == 300 == len(result.chain.extras.used_hf)
-    if not solve:
-        assert int(np.sum(result.chain.extras.used_hf)) == len(checked)
     # The subchain length is set by the error of a surrogate that has not seen the point.
     assert len(hook.state.hf_errors) == len(checked) + 1
     assert min(hook.state.hf_errors) > 0.3 - 1e-9

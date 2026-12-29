@@ -23,7 +23,7 @@ from riccius import loglike
 from study_common import CASES, hf_posteriors, load_case, load_rows, samples_file
 
 METHODS = {
-    "ours_separate": ("Ours", STYLE["ours"][1]),
+    "ours": ("Ours", STYLE["ours"][1]),
     "riccius": ("No DA correction", "#f47230"),
     "riccius_loglike": ("Riccius et al.", "#7a4cc2"),
 }
@@ -58,7 +58,7 @@ def plot_points(runs: dict[str, Any], rows: dict[str, Any], problem: Any, poster
         n0 = run["n_init"]
         initial, added = run["surrogate_X"][0][:n0], np.concatenate([x[n0:] for x in run["surrogate_X"]])
         # In the sampling of ours, the HF model is solved where a subchain ends.
-        checks = np.concatenate(run["chains"]) if k == "ours_separate" else np.empty((0, len(mean)))
+        checks = np.concatenate(run["chains"]) if k == "ours" else np.empty((0, len(mean)))
         for ax in axes[:, j]:
             ax.add_patch(ellipse(posterior, facecolor=GREY, edgecolor="none", zorder=1))
             ax.add_patch(ellipse(posterior, fill=False, edgecolor=INK, lw=1.2, zorder=5))
@@ -207,7 +207,7 @@ def main() -> None:
         if missing:
             print(f"problem {seed}: no saved run of {', '.join(missing)}")
         runs = {k: joblib.load(f) for k, f in files.items() if k not in missing}
-        if not {"ours_separate", "riccius"} & set(runs):
+        if not {"ours", "riccius"} & set(runs):
             continue
         rows, problem, posterior = {k: results[seed, k] for k in runs}, m.build_problem(problem_seed=seed), hf_posteriors(args.case)[seed]
         folder = m.RESULTS_DIR / "figures"

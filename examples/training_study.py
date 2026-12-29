@@ -84,7 +84,7 @@ def points_ours(m: Any, problem: Any, seed: int, n: int, n_jobs: int) -> dict[st
     solved. All chains run, because they end their training together."""
     surrogate, X, _ = initial_design(m, problem, seed)
     with open(os.devnull, "w") as null, contextlib.redirect_stdout(null):
-        state = train_ours(m, problem, seed, surrogate, n_jobs=n_jobs, share=False)[0][0]
+        state = train_ours(m, problem, seed, surrogate, n_jobs=n_jobs)[0][0]
         trained = state.model.lf_model.X_history
         missing = n - len(trained)
         proposed = proposed_points(state, MAX_SUBCHAIN * (2 + missing)) if missing > 0 else []
