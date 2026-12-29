@@ -87,6 +87,15 @@ def save_samples(case: str, seed: int, method: str, chains: list[np.ndarray], st
     partial.replace(file)  # never leaves a half-written file
 
 
+def save_details(case: str, seed: int, method: str, details: dict[str, Any], study: str = "sampling") -> None:
+    """Everything needed to draw one run: see `run_one` in `sampling_study.py`."""
+    file = samples_file(case, seed, method, study).with_suffix(".joblib")
+    file.parent.mkdir(parents=True, exist_ok=True)
+    partial = file.with_suffix(".partial")
+    joblib.dump(details, partial, compress=3)
+    partial.replace(file)
+
+
 def hf_posteriors(case: str) -> dict[int, tuple[np.ndarray, np.ndarray]]:
     """Mean and covariance of the HF-only posterior of every problem solved by `reference_study.py`."""
     mesh_size = getattr(load_case(case), "MESH_SIZE", None)

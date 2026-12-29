@@ -1,6 +1,7 @@
 """Sampling study: how many HF solves does each method need until its chains have converged?
 
 - `ours_separate`: every chain trains a surrogate of its own, which stops by its own rule and is then frozen;
+- `riccius_loglike`: the method of Riccius et al. itself, with a GP of the log-likelihood (`riccius.py`);
 - `lhs_N`: a surrogate trained on a Latin hypercube of N points over the prior;
 - `riccius`, shown as "no DA correction": every chain samples a surrogate of its own and trains it
   online: the HF model is called only where the surrogate is uncertain, and nothing corrects the
@@ -15,7 +16,8 @@ have the same random starts and the same convergence test, and all solves count,
     python sampling_study.py --case toy_problem --seeds 0 1 2 --n-jobs 5
     python plot_studies.py --case toy_problem
 
-Finished runs are kept, so starting again only adds what is missing.
+Every run also leaves `seed_N_<method>.npz`, its posterior samples, and `seed_N_<method>.joblib`, its
+full chains, HF solves and surrogate predictions, for figures. Finished runs are kept, so starting again only adds what is missing.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ import time
 from typing import Any
 
 import numpy as np
+import riccius
 import study_common
 from study_common import (
     LEARNING,
@@ -33,6 +36,7 @@ from study_common import (
     MIN_ESS,
     RHAT,
     SEED_STRIDE,
+    TAU,
     add_row,
     chain_starts,
     fit,
@@ -43,6 +47,7 @@ from study_common import (
     load_case,
     load_rows,
     loglike_error,
+    save_details,
     save_samples,
     solve_all,
     study_parser,
@@ -60,7 +65,7 @@ from gp_active_mcmc.verification.metrics import gaussian_wasserstein2
 from gp_active_mcmc.verification.rounds import ConvergenceConfig, run_until_rhat_converged
 
 LHS_SIZES = (50, 100, 200, 400)
-DEFAULT_METHODS = ("ours_separate", "riccius", *(f"lhs_{n}" for n in LHS_SIZES))
+DEFAULT_METHODS = ("ours_separate", "riccius", "riccius_loglike", *(f"lhs_{n}" for n in LHS_SIZES))
 METHODS = (*DEFAULT_METHODS, "ours", "riccius_shared")
 
 
@@ -78,10 +83,15 @@ def after_round(common: PODGPSurrogate | None, n_initial: int) -> Any:
     return hook
 
 
-def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jobs: int) -> tuple[dict[str, Any], list[np.ndarray]]:
-    """Returns the row of results, and the posterior samples of every chain without the burn-in."""
-    m, t0, hook = load_case(case), time.time(), None
+def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jobs: int) -> tuple[dict[str, Any], list[np.ndarray], dict[str, Any]]:
+    """Returns the row of results, the posterior samples of every chain without the burn-in, and the
+    details of the run for figures."""
+    m, t0, hook, trained = load_case(case), time.time(), None, []
     problem = m.build_problem(problem_seed=seed)
+    config = ConvergenceConfig(
+        chunk_size=MAX_SUBCHAIN, max_total_coarse_evals=MAX_SAMPLING, rhat_threshold=RHAT, min_ess=MIN_ESS,
+        burn_in_fraction=0.1, n_jobs=n_jobs,
+    )
     live = m.RESULTS_DIR / "logs" / f"live_{method}_{seed}.log"  # R-hat after every round of the current problem
     live.parent.mkdir(parents=True, exist_ok=True)
     with open(live, "w", buffering=1) as log, contextlib.redirect_stdout(log):
@@ -95,6 +105,13 @@ def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jo
                 "trained_to_limit": bool(metas[0]["converged_adaptive"]), "training_rhat": metas[0]["adapt_rhat"],
                 "training_steps": [meta["adapt_coarse_evals_used"] for meta in metas],
             }
+        elif method == "riccius_loglike":
+            _, X, Y = initial_design(m, problem, seed)
+            hf_training, training, states = len(X), {"gamma_v": TAU**2}, []
+            run = riccius.run(
+                problem, X, Y, chain_starts(problem, seed), gamma_v=TAU**2, seed=seed, config=config,
+                max_points=study_common.LEARNING.max_training_points,
+            )
         elif method in ("riccius", "riccius_shared"):
             surrogate, X, _ = initial_design(m, problem, seed)
             hf_training, training = len(X), {}
@@ -115,16 +132,13 @@ def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jo
                 seed_base=seed * SEED_STRIDE + _SEED_OFFSETS["pretrained"], subsampling_rate=MAX_SUBCHAIN,
             )
         gave_up = method.startswith("ours") and metas[0]["gave_up"]
-        run = {  # too many training points: there is no sampling, and the training chains are kept
-            "converged": False, "burn_in": 0, "ess_bulk": None, "chains": [t[2] for t in trained], "final_states": states,
-        } if gave_up else run_until_rhat_converged(
-            [lambda s=s: s for s in states], param_names=problem.param_names,
-            config=ConvergenceConfig(
-                chunk_size=MAX_SUBCHAIN, max_total_coarse_evals=MAX_SAMPLING, rhat_threshold=RHAT, min_ess=MIN_ESS,
-                burn_in_fraction=0.1, n_jobs=n_jobs,
-            ),
-            post_round_hook=hook, max_hf_evals=study_common.LEARNING.max_training_points if hook else None,
-        )
+        if gave_up:  # too many training points: there is no sampling, and the training chains are kept
+            run = {"converged": False, "burn_in": 0, "ess_bulk": None, "chains": [t[2] for t in trained], "final_states": states}
+        elif states:
+            run = run_until_rhat_converged(
+                [lambda s=s: s for s in states], param_names=problem.param_names, config=config,
+                post_round_hook=hook, max_hf_evals=study_common.LEARNING.max_training_points if hook else None,
+            )
     chains = [np.asarray(c.samples[run["burn_in"] or 0:]) for c in run["chains"]]
     samples = np.concatenate(chains)
     mean, cov = samples.mean(0), np.cov(samples.T)
@@ -132,30 +146,48 @@ def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jo
     test = np.random.default_rng(seed).multivariate_normal(*posterior, size=n_test)
     test = [x for x in test if np.isfinite(problem.prior.logpdf(x))]
     y_hf = solve_all(problem, test, n_jobs)
-    if method.startswith("riccius"):  # every HF solve became a training point
+    if method == "riccius_loglike":
+        surrogates, gave_up = run["surrogates"], run["too_many_points"]
+        hf_sampling = sum(len(gp.X) - hf_training for gp in surrogates)
+        data = [(gp.X, gp.L) for gp in surrogates]
+        predictions = [gp.predict(np.array(test)) for gp in surrogates]
+        hf_values = np.array([riccius.loglike(problem, y) for y in y_hf])
+        errors = [hf_values - mean_ for mean_, _ in predictions]
+    elif method.startswith("riccius"):  # every HF solve became a training point
         models = [s.model.freeze() for s in run["final_states"]]
         hf_sampling = hook.total - hf_training
         gave_up = not run["converged"] and hook.largest >= study_common.LEARNING.max_training_points
     else:
         models = [s.model for s in states]
         hf_sampling = 0 if gave_up else sum(int(np.sum(c.extras.used_hf)) for c in run["chains"])
+    if method != "riccius_loglike":
+        fitted = [model.lf_model for model in models]
+        data = [(s.X_history, s.Y_history) for s in fitted]
+        predictions = [s.predict(np.array(test)) for s in fitted]
+        errors = [np.array([loglike_error(problem, y, model.coarse(x)) for x, y in zip(test, y_hf, strict=True)]) for model in models]
+    one = slice(0, 1 if method.startswith("lhs") else None)  # the chains of `lhs_N` have the same surrogate
+    details = {
+        "seed": seed, "method": method, "tau": TAU, "n_init": hf_training if method.startswith("lhs") else study_common.N_INIT,
+        "burn_in": run["burn_in"], "chains": [c.samples for c in run["chains"]], "used_hf": [c.extras.used_hf for c in run["chains"]],
+        "training_chains": [t[2].samples for t in trained], "training_used_hf": [t[2].extras.used_hf for t in trained],
+        "surrogate_X": [x for x, _ in data][one], "surrogate_Y": [y for _, y in data][one],  # Y is the log-likelihood for `riccius_loglike`
+        "test_theta": np.array(test), "test_hf": y_hf, "test_mean": [a for a, _ in predictions][one], "test_var": [b for _, b in predictions][one],
+    }
     row = {
         "seed": seed, "method": method, "converged": bool(run["converged"]),
         "hf_training": hf_training, "hf_sampling": hf_sampling, "hf_total": hf_training + hf_sampling,
-        "too_many_points": gave_up, "points_per_surrogate": [len(model.lf_model.X_history) for model in models],
+        "too_many_points": gave_up, "points_per_surrogate": [len(x) for x, _ in data],
         "tau": study_common.TAU,
-        "threshold_over_sigma": None if method.startswith("lhs") else hf_threshold(problem) / problem.sigma_obs,
-        **training, "subchain": [s.subsampling_rate for s in states],
+        "threshold_over_sigma": None if method.startswith("lhs") or method == "riccius_loglike" else hf_threshold(problem) / problem.sigma_obs,
+        **training, "subchain": [s.subsampling_rate for s in states] or [1] * len(chains),
         "ess_min": float(min((run["ess_bulk"] or {"none": 0.0}).values())),
         "acceptance": [float(np.mean(np.any(np.diff(c.samples, axis=0) != 0, axis=1))) for c in run["chains"]],
-        "loglike_error_sd": [
-            float(np.std([loglike_error(problem, y, model.coarse(x)) for x, y in zip(test, y_hf, strict=True)])) for model in models
-        ],
-        "pod_rank": int(models[0].lf_model.pod.rank),
+        "loglike_error_sd": [float(np.std(e)) for e in errors],
+        "pod_rank": None if method == "riccius_loglike" else int(fitted[0].pod.rank),
         "w2_to_hf_only": float(gaussian_wasserstein2(mean, cov, *posterior)),
         "posterior_mean": mean.tolist(), "posterior_cov": cov.tolist(), "wall_s": time.time() - t0,
     }
-    return row, chains
+    return row, chains, details
 
 
 def main() -> None:
@@ -179,8 +211,9 @@ def main() -> None:
     for seed in args.seeds:
         for method in args.methods:
             if (seed, method) not in done:
-                row, chains = run_one(args.case, seed, method, posteriors[seed], args.n_test, args.n_jobs)
+                row, chains, details = run_one(args.case, seed, method, posteriors[seed], args.n_test, args.n_jobs)
                 save_samples(args.case, seed, method, chains, study)  # first, so that every row has its samples
+                save_details(args.case, seed, method, details, study)
                 add_row(args.case, study, row)
                 print({k: v for k, v in row.items() if not k.startswith("posterior")}, flush=True)
 

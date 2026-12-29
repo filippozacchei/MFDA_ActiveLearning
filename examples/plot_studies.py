@@ -28,7 +28,7 @@ POSTERIOR_STYLE = {
 }
 TABLE_NAMES = {
     "ours_separate": "ours", "ours": "ours, shared surrogate",
-    "riccius": "no DA correction", "riccius_shared": "no DA correction, shared",
+    "riccius": "no DA correction", "riccius_loglike": "Riccius et al.", "riccius_shared": "no DA correction, shared",
 }
 INK, MUTED = "#191919", "#666666"
 plt.rcParams.update({
