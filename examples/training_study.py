@@ -2,8 +2,9 @@
 
 The methods differ only in where they put their training points:
 
-- `ours`: the points of our chains, with one common surrogate: the end of every subchain, and any
-  step at which the surrogate's own predicted error exceeds `study_common.hf_threshold`. After training has ended, the
+- `ours`: the points of our chains. Every chain has a surrogate of its own, and so a curve of its own
+  (`repeat` is the chain) against the points of that surrogate; the `N_CHAINS` chains together make
+  about as many times more solves. A chain solves at the end of every subchain, and at any step at which the surrogate's own predicted error exceeds `study_common.hf_threshold`. After training has ended, the
   production chains go on proposing points, so that every curve reaches the same size;
 - `lhs`: a new Latin hypercube over the prior for every size, repeated `--lhs-repeats` times;
 - `active`: active learning over the prior, adding the candidate with the largest predictive
@@ -80,18 +81,18 @@ def proposed_points(state: Any, steps: int) -> list[np.ndarray]:
 
 
 def points_ours(m: Any, problem: Any, seed: int, n: int, n_jobs: int) -> dict[str, Any]:
-    """The first `n` solves of our method, in the order in which they are made."""
+    """The first `n` training points of every chain's own surrogate, in the order in which they are
+    solved; the initial design is common to all chains."""
     surrogate, X, _ = initial_design(m, problem, seed)
     with open(os.devnull, "w") as null, contextlib.redirect_stdout(null):
-        states = [state for state, _meta, _chain in train_ours(m, problem, seed, surrogate, n_jobs=n_jobs)]
-        trained = states[0].model.lf_model.X_history
-        missing = n - len(trained)
-        proposed: list[list[np.ndarray]] = [[] for _ in states]
-        if missing > 0:
-            steps = MAX_SUBCHAIN * (2 + -(-missing // N_CHAINS))
-            proposed = joblib.Parallel(n_jobs=n_jobs)(joblib.delayed(proposed_points)(state, steps) for state in states)
-    in_turn = [theta for turn in zip(*proposed, strict=False) for theta in turn]
-    return {"X": np.array([*trained, *in_turn][:n]).tolist(), "n_trained": len(trained), "n_init": len(X)}
+        states = [state for state, _meta, _chain in train_ours(m, problem, seed, surrogate, n_jobs=n_jobs, share=False)]
+        trained = [state.model.lf_model.X_history for state in states]
+        steps = [MAX_SUBCHAIN * (2 + n - len(x)) if n > len(x) else 0 for x in trained]
+        proposed = joblib.Parallel(n_jobs=n_jobs)(
+            joblib.delayed(proposed_points)(state, k) if k else joblib.delayed(list)() for state, k in zip(states, steps, strict=True)
+        )
+    points = [np.array([*x, *new][:n]).tolist() for x, new in zip(trained, proposed, strict=True)]
+    return {"X": points, "n_trained": [len(x) for x in trained], "n_init": len(X)}
 
 
 def points_active(m: Any, problem: Any, seed: int, n: int, max_memory_gb: float) -> dict[str, Any]:
@@ -171,20 +172,25 @@ def main() -> None:
         if any(r.get("tau", 0.5) != TAU for r in load_rows(args.case, study)):
             raise SystemExit(f"`{study}` has results with another tau than {TAU:g}: move them away first.")
     sizes = [n for n in SIZES if n <= args.max_size]
-    points = {(r["seed"], r["method"]): r["X"] for r in load_rows(args.case, "training_points") if len(r["X"]) >= sizes[-1]}
+    points: dict[tuple[int, str, int], list[Any]] = {}  # of every surrogate: one per chain for `ours`
+    for r in load_rows(args.case, "training_points"):
+        for repeat, x in enumerate(r["X"] if r["method"] == "ours" else [r["X"]]):
+            if len(x) >= sizes[-1]:
+                points[r["seed"], r["method"], repeat] = x
     done = {(r["seed"], r["method"], r["repeat"]) for r in load_rows(args.case, "training") if r["curve"][-1]["n"] >= sizes[-1]}
     for seed in args.seeds:
         for method in args.methods:
-            if method != "lhs" and (seed, method) not in points:
+            if method != "lhs" and (seed, method, 0) not in points:
                 row = choose_points(args.case, seed, method, sizes[-1], args.n_jobs, args.max_memory_gb)
                 add_row(args.case, "training_points", row)
-                points[seed, method] = row["X"]
-                print("points", seed, method, len(row["X"]), f"{row['wall_s']:.0f}s", flush=True)
-            for repeat in range(args.lhs_repeats if method == "lhs" else 1):
+                for repeat, x in enumerate(row["X"] if method == "ours" else [row["X"]]):
+                    points[seed, method, repeat] = x
+                print("points", seed, method, f"{row['wall_s']:.0f}s", flush=True)
+            for repeat in range({"lhs": args.lhs_repeats, "ours": N_CHAINS}.get(method, 1)):
                 if (seed, method, repeat) in done:
                     continue
                 row = error_curve(
-                    args.case, seed, method, repeat, points.get((seed, method)), posteriors[seed], sizes, args.mode_tol,
+                    args.case, seed, method, repeat, points.get((seed, method, repeat)), posteriors[seed], sizes, args.mode_tol,
                     args.n_test, args.n_jobs,
                 )
                 add_row(args.case, "training", row)

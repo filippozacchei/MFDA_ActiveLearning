@@ -58,7 +58,7 @@ def plot_decay(rows: list[dict[str, Any]], out: Path) -> None:
     ax.axhline(limit, color=MUTED, lw=1, ls=(0, (4, 3)))
     ax.annotate(r"limit  $\tau/\sqrt{m}$", (n[-1], limit), xytext=(0, 4), textcoords="offset points", ha="right", color=MUTED, fontsize=9)
     ax.set(
-        xscale="log", yscale="log", xlim=(n[0] * 0.96, n[-1] * 1.05), xlabel="High-fidelity solves used for training",
+        xscale="log", yscale="log", xlim=(n[0] * 0.96, n[-1] * 1.05), xlabel="Training points of the surrogate (high-fidelity solves)",
         ylabel="Surrogate error near the posterior\n(RMSE / noise $\\sigma$)",
     )
     ax.xaxis.set_major_formatter(ScalarFormatter())
@@ -184,7 +184,10 @@ def main() -> None:
     m = load_case(args.case)
     if curves := load_rows(args.case, "training"):
         plot_decay(curves, m.RESULTS_DIR / "figures" / "training_decay")
-    chosen = {r["method"]: np.array(r["X"])[: args.n_points] for r in load_rows(args.case, "training_points") if r["seed"] == args.seed}
+    chosen = {  # for `ours`, the surrogate of the first chain
+        r["method"]: np.array(r["X"][0] if r["method"] == "ours" else r["X"])[: args.n_points]
+        for r in load_rows(args.case, "training_points") if r["seed"] == args.seed
+    }
     if chosen:
         problem = m.build_problem(problem_seed=args.seed)
         size = min(len(x) for x in chosen.values())
