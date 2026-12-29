@@ -158,7 +158,7 @@ L_UP = 0.10
 T = 150  # outlet-profile length after resample_profile
 # Every geometry is remeshed, so the output jitters slightly with h1 and L_down. At the
 # solver's default 0.025 that jitter is about as large as the surrogate's error limit
-# (tau = 0.5); at 0.0125 it is at most about a fifth of it, for 4 times the cost.
+# at tau = 0.5; at 0.0125 it is at most about a fifth of that limit, for 4 times the cost.
 MESH_SIZE = 0.0125
 KERNEL: KernelName = "matern52"
 GAMMA_THRESHOLD = 0.01  # 0.1 * the default sigma_obs below, matching MSD's convention

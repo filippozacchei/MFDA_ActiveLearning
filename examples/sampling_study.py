@@ -142,6 +142,7 @@ def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jo
         "seed": seed, "method": method, "converged": bool(run["converged"]),
         "hf_training": hf_training, "hf_sampling": hf_sampling, "hf_total": hf_training + hf_sampling,
         "too_many_points": gave_up, "points_per_surrogate": [len(model.lf_model.X_history) for model in models],
+        "tau": study_common.TAU,
         "threshold_over_sigma": None if method.startswith("lhs") else hf_threshold(problem) / problem.sigma_obs,
         **training, "subchain": [s.subsampling_rate for s in states],
         "ess_min": float(min((run["ess_bulk"] or {"none": 0.0}).values())),
@@ -170,10 +171,9 @@ def main() -> None:
     posteriors = hf_posteriors(args.case)
     if missing := [s for s in args.seeds if s not in posteriors]:
         raise SystemExit(f"No HF-only posterior for problems {missing}: run reference_study.py first.")
-    rows, problem = load_rows(args.case, study), load_case(args.case).build_problem(problem_seed=args.seeds[0])
-    threshold = hf_threshold(problem) / problem.sigma_obs
-    if any(not r["method"].startswith("lhs") and not np.isclose(r.get("threshold_over_sigma", 0.1), threshold) for r in rows):
-        raise SystemExit(f"`{study}` has runs with another HF threshold than {threshold:.3g} sigma: move them away first.")
+    rows = load_rows(args.case, study)
+    if any(r.get("tau", 0.5) != study_common.TAU for r in rows):  # tau sets the POD modes too, so also for `lhs_N`
+        raise SystemExit(f"`{study}` has runs with another tau than {study_common.TAU:g}: move them away first.")
     done = {(r["seed"], r["method"]) for r in rows}
     for seed in args.seeds:
         for method in args.methods:

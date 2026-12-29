@@ -115,7 +115,7 @@ def choose_points(case: str, seed: int, method: str, n: int, n_jobs: int, max_me
     m, t0 = load_case(case), time.time()
     problem = m.build_problem(problem_seed=seed)
     chosen = points_ours(m, problem, seed, n, n_jobs) if method == "ours" else points_active(m, problem, seed, n, max_memory_gb)
-    return {"seed": seed, "method": method, **chosen, "wall_s": time.time() - t0}
+    return {"seed": seed, "method": method, "tau": TAU, **chosen, "wall_s": time.time() - t0}
 
 
 def error_curve(
@@ -150,7 +150,7 @@ def error_curve(
         del surrogate
         gc.collect()
     return {
-        "seed": seed, "method": method, "repeat": repeat, "mode_tol": mode_tol,
+        "seed": seed, "method": method, "repeat": repeat, "mode_tol": mode_tol, "tau": TAU,
         "limit_over_sigma": TAU / np.sqrt(len(problem.y_obs)), "curve": curve, "wall_s": time.time() - t0,
     }
 
@@ -167,6 +167,9 @@ def main() -> None:
     posteriors = hf_posteriors(args.case)
     if missing := [s for s in args.seeds if s not in posteriors]:
         raise SystemExit(f"No HF-only posterior for problems {missing}: run reference_study.py first.")
+    for study in ("training_points", "training"):
+        if any(r.get("tau", 0.5) != TAU for r in load_rows(args.case, study)):
+            raise SystemExit(f"`{study}` has results with another tau than {TAU:g}: move them away first.")
     sizes = [n for n in SIZES if n <= args.max_size]
     points = {(r["seed"], r["method"]): r["X"] for r in load_rows(args.case, "training_points") if len(r["X"]) >= sizes[-1]}
     done = {(r["seed"], r["method"], r["repeat"]) for r in load_rows(args.case, "training") if r["curve"][-1]["n"] >= sizes[-1]}
