@@ -31,8 +31,7 @@ from gp_active_mcmc.verification.harness import (
     _init_adaptive_stm_production_states_independent,
 )
 
-CASES = {"toy_problem": "msd_methods", "navier_stokes": "ns_methods", "left_ventricle": "lv_methods",
-         "toy_wide": "wide_methods"}
+CASES = {"toy_problem": "msd_methods", "navier_stokes": "ns_methods", "left_ventricle": "lv_methods"}
 
 TAU = 0.5  # tolerated surrogate error in the log-likelihood
 N_INIT = 25  # initial solves, drawn from the prior; as many as between two refits
@@ -41,7 +40,7 @@ SHARE_EVERY = 100  # surrogate steps between two exchanges of training points
 POD_REFIT_EVERY = 25  # new solves between two refits of the POD and the GP
 N_CHAINS = 5
 ADAPT_RHAT, PATIENCE, MAX_ADAPT = 1.1, 5, 10_000  # end of training; the last is a cap per chain
-MAX_TRAINING_POINTS = 1_000  # an online method that needs more has failed; HF checks in sampling do not count
+MAX_TRAINING_POINTS = 1_000  # per surrogate; a GP with more is too expensive. HF checks in sampling do not count
 RHAT, MIN_ESS, MAX_SAMPLING = 1.01, 400.0, 50_000  # end of sampling, HF-only chains included
 SEED_STRIDE = 10_000  # as in the cases' run.py
 

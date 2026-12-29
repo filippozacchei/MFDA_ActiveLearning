@@ -295,7 +295,8 @@ def _adapt_until_chains_agree(
     n_initial = 0 if initial is None else len(initial)
 
     def too_many_points() -> bool:
-        return max_points is not None and n_initial + sum(p.n_hf for p in phases) >= max_points
+        new = [p.n_hf for p in phases]  # a common surrogate gets the points of all chains
+        return max_points is not None and n_initial + (max(new) if common is None else sum(new)) >= max_points
 
     while True:
         if common is None or share_every is None:

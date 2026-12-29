@@ -64,7 +64,7 @@ class OnlineLearningConfig:
     # stay separate. None: one surrogate per chain.
     share_every: int | None = None
     # If set (needs `adapt_rhat`), training is given up, without having converged, at the end of
-    # the round in which all chains together reach this many HF points, initial ones included.
+    # the round in which one surrogate reaches this many HF points, initial ones included.
     max_training_points: int | None = None
 
     def __post_init__(self) -> None:

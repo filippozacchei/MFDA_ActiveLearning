@@ -64,15 +64,16 @@ METHODS = (*DEFAULT_METHODS, "ours", "riccius_shared")
 
 
 def after_round(common: PODGPSurrogate | None, n_initial: int) -> Any:
-    """Counts the training points of all chains, for the limit on them. With `common`, it is then
-    trained on the new points and each chain gets a copy, as in the training of `ours`."""
+    """Counts the training points of every surrogate, for the limit on them. With `common`, it is then
+    trained on the new points of all chains and each chain gets a copy, as in the training of `ours`."""
     def hook(states: list[Any], _hf_evals: list[int]) -> tuple[list[Any], list[int]]:
         known = n_initial if common is None else len(common.X_history)
-        total = known + sum(len(s.model.lf_model.X_history) - known for s in states)
+        sizes = [len(s.model.lf_model.X_history) for s in states]
+        total = known + sum(n - known for n in sizes)
         if common is not None and known < total < study_common.LEARNING.max_training_points:
             _share_points(states, common)  # not beyond the limit, where the surrogate gets too large
-        hook.total = total
-        return states, [total] * len(states)
+        hook.total, hook.largest = total, max(sizes) if common is None else total
+        return states, [hook.largest] * len(states)
     return hook
 
 
@@ -133,14 +134,14 @@ def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jo
     if method.startswith("riccius"):  # every HF solve became a training point
         models = [s.model.freeze() for s in run["final_states"]]
         hf_sampling = hook.total - hf_training
-        gave_up = not run["converged"] and hook.total >= study_common.LEARNING.max_training_points
+        gave_up = not run["converged"] and hook.largest >= study_common.LEARNING.max_training_points
     else:
         models = [s.model for s in states]
         hf_sampling = 0 if gave_up else sum(int(np.sum(c.extras.used_hf)) for c in run["chains"])
     row = {
         "seed": seed, "method": method, "converged": bool(run["converged"]),
         "hf_training": hf_training, "hf_sampling": hf_sampling, "hf_total": hf_training + hf_sampling,
-        "too_many_points": gave_up,
+        "too_many_points": gave_up, "points_per_surrogate": [len(model.lf_model.X_history) for model in models],
         "threshold_over_sigma": None if method.startswith("lhs") else hf_threshold(problem) / problem.sigma_obs,
         **training, "subchain": [s.subsampling_rate for s in states],
         "ess_min": float(min((run["ess_bulk"] or {"none": 0.0}).values())),
