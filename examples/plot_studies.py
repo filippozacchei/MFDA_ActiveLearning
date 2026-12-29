@@ -184,10 +184,7 @@ def main() -> None:
     m = load_case(args.case)
     if curves := load_rows(args.case, "training"):
         plot_decay(curves, m.RESULTS_DIR / "figures" / "training_decay")
-    chosen = {  # for `ours`, the surrogate of the first chain
-        r["method"]: np.array(r["X"][0] if r["method"] == "ours" else r["X"])[: args.n_points]
-        for r in load_rows(args.case, "training_points") if r["seed"] == args.seed
-    }
+    chosen = {r["method"]: np.array(r["X"])[: args.n_points] for r in load_rows(args.case, "training_points") if r["seed"] == args.seed}
     if chosen:
         problem = m.build_problem(problem_seed=args.seed)
         size = min(len(x) for x in chosen.values())
