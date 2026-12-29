@@ -63,6 +63,9 @@ class OnlineLearningConfig:
     # It is refitted every `pod_refit_every` points, without the `pod_refit_max` limit. Proposals
     # stay separate. None: one surrogate per chain.
     share_every: int | None = None
+    # If set (needs `adapt_rhat`), training is given up, without having converged, at the end of
+    # the round in which all chains together reach this many HF points, initial ones included.
+    max_training_points: int | None = None
 
     def __post_init__(self) -> None:
         if self.patience <= 0:

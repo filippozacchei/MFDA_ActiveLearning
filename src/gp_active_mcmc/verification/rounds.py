@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import os
 import time
 from collections.abc import Callable
@@ -53,6 +54,7 @@ def _reset_model_log(model: Any | None) -> None:
 
 def _run_chunk(state: _ChunkState, chunk_size: int) -> tuple[_ChunkState, MCMCChain, int]:
     """Advance one replicate by one chunk of coarse-evaluation budget."""
+    gc.collect()  # GPy models hold reference cycles, so those of earlier rounds linger otherwise
     iterations = max(1, chunk_size // state.subsampling_rate)
     coarse_evals_spent = iterations * state.subsampling_rate
 

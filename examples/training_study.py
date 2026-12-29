@@ -3,7 +3,7 @@
 The methods differ only in where they put their training points:
 
 - `ours`: the points of our chains, with one common surrogate: the end of every subchain, and any
-  step at which the surrogate's own predicted error exceeds the case's `GAMMA_THRESHOLD`. After training has ended, the
+  step at which the surrogate's own predicted error exceeds `study_common.hf_threshold`. After training has ended, the
   production chains go on proposing points, so that every curve reaches the same size;
 - `lhs`: a new Latin hypercube over the prior for every size, repeated `--lhs-repeats` times;
 - `active`: active learning over the prior, adding the candidate with the largest predictive

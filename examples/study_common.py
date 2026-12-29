@@ -10,6 +10,7 @@ import argparse
 import importlib
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -30,21 +31,23 @@ from gp_active_mcmc.verification.harness import (
     _init_adaptive_stm_production_states_independent,
 )
 
-CASES = {"toy_problem": "msd_methods", "navier_stokes": "ns_methods", "left_ventricle": "lv_methods"}
+CASES = {"toy_problem": "msd_methods", "navier_stokes": "ns_methods", "left_ventricle": "lv_methods",
+         "toy_wide": "wide_methods"}
 
 TAU = 0.5  # tolerated surrogate error in the log-likelihood
-N_INIT = 10  # initial solves, drawn from the prior
+N_INIT = 25  # initial solves, drawn from the prior; as many as between two refits
 MAX_SUBCHAIN = 100  # most surrogate steps between two HF solves, in training and in sampling
 SHARE_EVERY = 100  # surrogate steps between two exchanges of training points
 POD_REFIT_EVERY = 25  # new solves between two refits of the POD and the GP
 N_CHAINS = 5
 ADAPT_RHAT, PATIENCE, MAX_ADAPT = 1.1, 5, 10_000  # end of training; the last is a cap per chain
+MAX_TRAINING_POINTS = 1_000  # an online method that needs more has failed; HF checks in sampling do not count
 RHAT, MIN_ESS, MAX_SAMPLING = 1.01, 400.0, 50_000  # end of sampling, HF-only chains included
 SEED_STRIDE = 10_000  # as in the cases' run.py
 
 LEARNING = OnlineLearningConfig(
     pod_refit_every=POD_REFIT_EVERY, pod_refit_max=None, tau=TAU, patience=PATIENCE, adapt_rhat=ADAPT_RHAT,
-    share_every=SHARE_EVERY,
+    share_every=SHARE_EVERY, max_training_points=MAX_TRAINING_POINTS,
 )
 
 
@@ -71,13 +74,13 @@ def add_row(case: str, study: str, row: dict[str, Any]) -> None:
         f.write(json.dumps(row) + "\n")
 
 
-def samples_file(case: str, seed: int, method: str) -> Path:
-    return load_case(case).RESULTS_DIR / "sampling" / f"seed_{seed}_{method}.npz"
+def samples_file(case: str, seed: int, method: str, study: str = "sampling") -> Path:
+    return load_case(case).RESULTS_DIR / study / f"seed_{seed}_{method}.npz"
 
 
-def save_samples(case: str, seed: int, method: str, chains: list[np.ndarray]) -> None:
+def save_samples(case: str, seed: int, method: str, chains: list[np.ndarray], study: str = "sampling") -> None:
     """Posterior samples of every chain of the sampling study, without the burn-in."""
-    file = samples_file(case, seed, method)
+    file = samples_file(case, seed, method, study)
     file.parent.mkdir(parents=True, exist_ok=True)
     partial = file.with_suffix(".partial")
     with open(partial, "wb") as f:
@@ -92,6 +95,12 @@ def hf_posteriors(case: str) -> dict[int, tuple[np.ndarray, np.ndarray]]:
         r["seed"]: (np.array(r["posterior_mean"]), np.array(r["posterior_cov"]))
         for r in load_rows(case, "reference") if r["mesh_size"] == mesh_size
     }
+
+
+def hf_threshold(problem: Any) -> float:
+    """The online methods call the HF model where the surrogate's uncertainty, averaged over the
+    measurements, is above this: the same limit as for the real error that ends the training of `ours`."""
+    return float(TAU * problem.sigma_obs / np.sqrt(np.size(problem.y_obs)))
 
 
 def solve_all(problem: Any, X: Any, n_jobs: int = 1) -> np.ndarray:
@@ -137,12 +146,12 @@ def chain_starts(problem: Any, seed: int) -> np.ndarray:
     return _chain_starts(problem, None, n_chains=N_CHAINS, seed_base=seed * SEED_STRIDE)
 
 
-def train_ours(m: Any, problem: Any, seed: int, surrogate: PODGPSurrogate, *, n_jobs: int = 1) -> list[Any]:
-    """Posterior-guided training of the common surrogate. Returns one (production state,
-    summary, training chain) per chain."""
+def train_ours(m: Any, problem: Any, seed: int, surrogate: PODGPSurrogate, *, n_jobs: int = 1, share: bool = True) -> list[Any]:
+    """Posterior-guided training of the common surrogate or, without `share`, of one surrogate per
+    chain. Returns one (production state, summary, training chain) per chain."""
     return _init_adaptive_stm_production_states_independent(
-        problem, surrogate=surrogate, gamma_threshold=m.GAMMA_THRESHOLD, max_adapt_coarse_evals=MAX_ADAPT,
+        problem, surrogate=surrogate, gamma_threshold=hf_threshold(problem), max_adapt_coarse_evals=MAX_ADAPT,
         seed_base=seed * SEED_STRIDE + methods._SEED_OFFSETS["adaptive_stm"], n_chains=N_CHAINS,
-        theta0=chain_starts(problem, seed), online_learning=LEARNING, max_subchain=MAX_SUBCHAIN, n_jobs=n_jobs,
+        theta0=chain_starts(problem, seed), online_learning=LEARNING if share else replace(LEARNING, share_every=None), max_subchain=MAX_SUBCHAIN, n_jobs=n_jobs,
         parallel_backend=None,
     )

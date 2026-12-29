@@ -6,6 +6,7 @@ there. `n_chains` replicates advance in synchronized joblib-parallel rounds of
 from __future__ import annotations
 
 import copy
+import gc
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -270,6 +271,7 @@ def _share_points(phases: list[_AdaptivePhase], common: PODGPSurrogate) -> None:
         phase.model.lf_model = copy.deepcopy(common)  # with its refit counters
         phase.model._last_coarse_theta = None  # computed with the replaced surrogate
         phase.model._last_coarse_output = None
+    gc.collect()  # the replaced GPy models hold reference cycles
 
 
 def _second_half_rhat(phases: list[_AdaptivePhase], param_names: tuple[str, ...]) -> float:
@@ -282,34 +284,44 @@ def _second_half_rhat(phases: list[_AdaptivePhase], param_names: tuple[str, ...]
 
 def _adapt_until_chains_agree(
     parallel: Any, phases: list[_AdaptivePhase], *, problem: Problem, max_coarse_evals: int, rhat_threshold: float,
-    share_every: int | None = None,
+    share_every: int | None = None, max_points: int | None = None,
 ) -> list[tuple[_ChunkState, dict[str, Any], MCMCChain]]:
     """Advances all adaptive phases in rounds and ends them together, once every surrogate
     passes its own checks and R-hat across the chains is at most `rhat_threshold`. Chains
     exchange nothing but samples, and only for this test, unless `share_every` is set: then
     they also train one common surrogate (see `OnlineLearningConfig.share_every`)."""
     common = None if share_every is None else cast(PODGPSurrogate, phases[0].model.lf_model).copy()
+    initial = cast(PODGPSurrogate, phases[0].model.lf_model).X_history
+    n_initial = 0 if initial is None else len(initial)
+
+    def too_many_points() -> bool:
+        return max_points is not None and n_initial + sum(p.n_hf for p in phases) >= max_points
+
     while True:
         if common is None or share_every is None:
             phases = parallel(joblib.delayed(_adapt_one_round)(p, max_coarse_evals) for p in phases)
         else:
             for _ in range(max(1, _ADAPT_ROUND // share_every)):
                 phases = parallel(joblib.delayed(_adapt_one_round)(p, max_coarse_evals, share_every) for p in phases)
+                if too_many_points():
+                    break  # before the points are merged into one large surrogate
                 _share_points(phases, common)
         rhat = _second_half_rhat(phases, problem.param_names)
         accurate = [bool(p.hook.has_converged()) for p in phases]
-        done = all(accurate) and rhat <= rhat_threshold
+        gave_up = too_many_points()
+        done = all(accurate) and rhat <= rhat_threshold and not gave_up
         steps = min(p.coarse_evals_used for p in phases)
         print(
             f"  [adaptive_stm] adapting: {steps} coarse evals, R-hat across chains {rhat:.3f}, "
             f"accurate surrogates {sum(accurate)}/{len(phases)}, HF {sum(p.n_hf for p in phases)}",
             flush=True,
         )
-        if done or steps >= max_coarse_evals:
+        if done or gave_up or steps >= max_coarse_evals:
             break
     results = [_finish_adaptive_phase(problem, p, converged=done) for p in phases]
     for _state, meta, _chain in results:
         meta["adapt_rhat"] = rhat
+        meta["gave_up"] = gave_up
     return results
 
 
@@ -360,7 +372,8 @@ def _init_adaptive_stm_production_states_independent(
             ]
             return _adapt_until_chains_agree(
                 parallel, phases, problem=problem, max_coarse_evals=max_adapt_coarse_evals,
-                rhat_threshold=online_learning.adapt_rhat, share_every=online_learning.share_every,
+                rhat_threshold=online_learning.adapt_rhat, max_points=online_learning.max_training_points,
+                share_every=online_learning.share_every,
             )
         results: list[tuple[_ChunkState, dict[str, Any], MCMCChain]] = parallel(
             joblib.delayed(_one_adaptive_phase)(i) for i in range(n_chains)
