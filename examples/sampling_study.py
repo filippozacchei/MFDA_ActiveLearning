@@ -2,9 +2,10 @@
 
 - `ours_separate`: every chain trains a surrogate of its own, which stops by its own rule and is then frozen;
 - `lhs_N`: a surrogate trained on a Latin hypercube of N points over the prior;
-- `riccius`: every chain samples a surrogate of its own and trains it online: the HF model is called
-  only where the surrogate is uncertain, and nothing corrects the posterior. This follows Algorithm 1
-  of Riccius et al. (2026), with our POD-GP in place of their GP of the log-likelihood;
+- `riccius`, shown as "no DA correction": every chain samples a surrogate of its own and trains it
+  online: the HF model is called only where the surrogate is uncertain, and nothing corrects the
+  posterior. The idea is that of Riccius et al. (2026), but it is not their method: it has our POD-GP,
+  sampler and starts, so that it differs from ours in the correction;
 - `ours` and `riccius_shared`: the same two, but the chains train one common surrogate. They then
   agree on its error too, which R-hat cannot show, so they only run when asked for with `--methods`.
 
