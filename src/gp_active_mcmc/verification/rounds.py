@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import gc
+import io
 import os
+import pickle
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -107,6 +110,65 @@ def _concat_chain_blocks(blocks: list[MCMCChain]) -> MCMCChain:
 
 # Seconds between two saves of an unfinished run.
 _SAVE_EVERY = 60.0
+
+
+_worker_surrogates: dict[Path, Any] = {}  # the frozen surrogates that this worker process has read
+
+
+class _FrozenSurrogates:
+    """Sends chains to joblib's workers without their frozen surrogates.
+
+    A surrogate can be far larger than the rest of a chain, and it does not change while frozen.
+    So it is written to a file once, each worker reads it once, and only the rest of the chain is
+    copied in every round.
+    """
+
+    def __init__(self, states: list[_ChunkState], folder: Path) -> None:
+        self.paths: list[Path] = []
+        self._own: dict[Path, Any] = {}
+        for state in states:
+            surrogate = state.model.lf_model  # type: ignore[union-attr]
+            if not any(surrogate is known for known in self._own.values()):
+                path = folder / f"surrogate_{len(self.paths)}.pkl"
+                path.write_bytes(cloudpickle.dumps(surrogate))
+                self.paths.append(path)
+                self._own[path] = surrogate
+
+    def pack(self, state: _ChunkState) -> bytes:
+        return _pack(state, self._own)
+
+    def unpack(self, packed: bytes) -> _ChunkState:
+        return _unpack(packed, self._own)
+
+
+def _pack(state: _ChunkState, surrogates: dict[Path, Any]) -> bytes:
+    names = {id(surrogate): path for path, surrogate in surrogates.items()}
+
+    class Pickler(cloudpickle.Pickler):  # type: ignore[misc]
+        def persistent_id(self, obj: Any) -> Path | None:
+            return names.get(id(obj))
+
+    buffer = io.BytesIO()
+    Pickler(buffer).dump(state)
+    return buffer.getvalue()
+
+
+def _unpack(packed: bytes, surrogates: dict[Path, Any]) -> _ChunkState:
+    class Unpickler(pickle.Unpickler):
+        def persistent_load(self, pid: Any) -> Any:
+            return surrogates[pid]
+
+    state: _ChunkState = Unpickler(io.BytesIO(packed)).load()
+    return state
+
+
+def _run_packed_chunk(packed: bytes, chunk_size: int, paths: list[Path]) -> tuple[bytes, MCMCChain, int]:
+    """`_run_chunk` in a worker, for a chain packed by `_FrozenSurrogates`."""
+    if set(_worker_surrogates) != set(paths):  # a new worker, or one that served an earlier run
+        _worker_surrogates.clear()
+        _worker_surrogates.update({path: pickle.loads(path.read_bytes()) for path in paths})
+    state, chain, coarse_evals_spent = _run_chunk(_unpack(packed, _worker_surrogates), chunk_size)
+    return _pack(state, _worker_surrogates), chain, coarse_evals_spent
 
 
 def _save_progress(path: Path, progress: dict[str, Any]) -> None:
@@ -258,13 +320,33 @@ def run_until_rhat_converged(
     if config.parallel_backend is not None and effective_n_jobs != 1:
         parallel_kwargs["backend"] = config.parallel_backend
 
-    with joblib.Parallel(**parallel_kwargs) as parallel:
+    # With other processes, frozen surrogates are sent once and not in every round. A hook or a
+    # checkpoint needs the whole chains, so these runs keep sending them.
+    separate = (
+        effective_n_jobs != 1
+        and config.parallel_backend != "threading"
+        and post_round_hook is None
+        and checkpoint is None
+        and all(s.model is not None and s.model.frozen for s in states)
+    )
+
+    with tempfile.TemporaryDirectory() as folder, joblib.Parallel(**parallel_kwargs) as parallel:
+        frozen = _FrozenSurrogates(states, Path(folder)) if separate else None
+        packed = [frozen.pack(s) for s in states] if frozen else []
         while True:
-            chunk_results = parallel(
-                joblib.delayed(_run_chunk)(states[i], config.chunk_size) for i in range(n_chains)
-            )
-            for i, (new_state, block, coarse_evals_spent) in enumerate(chunk_results):
-                states[i] = new_state
+            if frozen:
+                packed_results = parallel(
+                    joblib.delayed(_run_packed_chunk)(p, config.chunk_size, frozen.paths) for p in packed
+                )
+                packed = [result[0] for result in packed_results]
+                advanced = [result[1:] for result in packed_results]
+            else:
+                chunk_results = parallel(
+                    joblib.delayed(_run_chunk)(states[i], config.chunk_size) for i in range(n_chains)
+                )
+                states = [result[0] for result in chunk_results]
+                advanced = [result[1:] for result in chunk_results]
+            for i, (block, coarse_evals_spent) in enumerate(advanced):
                 blocks[i].append(block)
                 coarse_evals_per_chain[i] += coarse_evals_spent
                 hf_evals_per_chain[i] += _chain_hf_count(block)
@@ -307,6 +389,8 @@ def run_until_rhat_converged(
                 last_save = time.monotonic()
 
             if final:
+                if frozen:
+                    states = [frozen.unpack(p) for p in packed]
                 return {
                     "chains": chains_so_far,
                     "rounds_run": rounds_run,
