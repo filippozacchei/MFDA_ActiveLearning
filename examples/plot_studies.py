@@ -167,7 +167,8 @@ def plot_posterior(case: str, seed: int, out: Path, *, n_kde: int = 5_000) -> No
 def print_table(rows: list[dict[str, Any]]) -> None:
     """Medians over the problems; the totals of runs that did not converge are what they had spent."""
     print(f"{'method':<26}{'converged':>11}{'training':>10}{'sampling':>10}{'total':>8}{'accepted':>10}{'W2 to HF-only':>15}")
-    for k in sorted({r["method"] for r in rows}, key=lambda k: (k != "ours", k.startswith("lhs"), int(k[4:]) if k.startswith("lhs") else len(k))):
+    order = ("ours", "riccius", "riccius_loglike", "lhs", "active")
+    for k in sorted({r["method"] for r in rows}, key=lambda k: (order.index(k.rstrip("_0123456789")), len(k), k)):
         q = [r for r in rows if r["method"] == k]
         med = {c: np.median([r[c] for r in q]) for c in ("hf_training", "hf_sampling", "hf_total")}
         print(

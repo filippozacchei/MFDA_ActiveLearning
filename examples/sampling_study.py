@@ -3,12 +3,13 @@
 - `ours`: every chain trains a surrogate of its own (`study_common.train_ours`), which is then frozen;
 - `riccius_loglike`: the method of Riccius et al. itself, with a GP of the log-likelihood (`riccius.py`);
 - `lhs_N`: a surrogate trained on a Latin hypercube of N points over the prior;
+- `active_N`: a surrogate trained on N points chosen by active learning over the prior;
 - `riccius`, shown as "no DA correction": every chain samples a surrogate of its own and trains it
   online: the HF model is called only where the surrogate is uncertain, and nothing corrects the
   posterior. The idea is that of Riccius et al. (2026), but it is not their method: it has our POD-GP,
   sampler and starts, so that it differs from ours in the correction.
 
-Ours and `lhs_N` sample alike: frozen surrogate, HF correction after every subchain. All methods
+Ours, `lhs_N` and `active_N` sample alike: frozen surrogate, HF correction after every subchain. All methods
 have the same random starts and the same convergence test, and all solves count, training included.
 
     python sampling_study.py --case toy_problem --seeds 0 1 2 --n-jobs 5
@@ -45,6 +46,7 @@ from study_common import (
     load_case,
     load_rows,
     loglike_error,
+    points_active,
     save_details,
     save_samples,
     solve_all,
@@ -60,8 +62,26 @@ from gp_active_mcmc.verification.methods import (
 from gp_active_mcmc.verification.metrics import gaussian_wasserstein2
 from gp_active_mcmc.verification.rounds import ConvergenceConfig, run_until_rhat_converged
 
-LHS_SIZES = (50, 100, 200, 400)
-METHODS = ("ours", "riccius", "riccius_loglike", *(f"lhs_{n}" for n in LHS_SIZES))
+PRETRAINED_SIZES = (50, 100, 200, 400, 1000, 1500)
+PRETRAINED = tuple(f"{design}_{n}" for design in ("lhs", "active") for n in PRETRAINED_SIZES)
+METHODS = ("ours", "riccius", "riccius_loglike", *PRETRAINED)
+
+
+def pretraining_points(case: str, m: Any, problem: Any, seed: int, method: str) -> np.ndarray:
+    """The points of `lhs_N` or `active_N`. Those of active learning are chosen once, for the largest N,
+    and kept in `training_points`, where the training study may already have left them."""
+    design, n = method.split("_")[0], int(method.split("_")[1])
+    if design == "lhs":
+        return latin_hypercube(problem.prior, n, np.random.default_rng([seed, n, 0]))
+    stored = [
+        r["X"] for r in load_rows(case, "training_points")
+        if (r["seed"], r["method"], r["tau"]) == (seed, "active", TAU) and len(r["X"]) >= n
+    ]
+    if not stored:
+        chosen = points_active(m, problem, seed, max(PRETRAINED_SIZES), max_memory_gb=8.0)
+        add_row(case, "training_points", {"seed": seed, "method": "active", "tau": TAU, **chosen})
+        stored = [chosen["X"]]
+    return np.array(stored[0][:n])
 
 
 def count_points(n_initial: int) -> Any:
@@ -114,8 +134,8 @@ def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jo
             ]
             hook = count_points(len(X))
         else:
-            hf_training, training = int(method.removeprefix("lhs_")), {}
-            X = latin_hypercube(problem.prior, hf_training, np.random.default_rng([seed, hf_training, 0]))
+            X = pretraining_points(case, m, problem, seed, method)
+            hf_training, training = len(X), {}
             surrogate = fit(problem, m.KERNEL, X, solve_all(problem, X, n_jobs))
             states = _init_pretrained_production_states(
                 problem, surrogate=surrogate, theta0=chain_starts(problem, seed),
@@ -155,9 +175,9 @@ def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jo
         data = [(s.X_history, s.Y_history) for s in fitted]
         predictions = [s.predict(np.array(test)) for s in fitted]
         errors = [np.array([loglike_error(problem, y, model.coarse(x)) for x, y in zip(test, y_hf, strict=True)]) for model in models]
-    one = slice(0, 1 if method.startswith("lhs") else None)  # the chains of `lhs_N` have the same surrogate
+    one = slice(0, 1 if method in PRETRAINED else None)  # these chains have the same surrogate
     details = {
-        "seed": seed, "method": method, "tau": TAU, "n_init": hf_training if method.startswith("lhs") else study_common.N_INIT,
+        "seed": seed, "method": method, "tau": TAU, "n_init": hf_training if method in PRETRAINED else study_common.N_INIT,
         "burn_in": run["burn_in"], "chains": [c.samples for c in run["chains"]], "used_hf": [c.extras.used_hf for c in run["chains"]],
         "training_chains": [t[2].samples for t in trained], "training_used_hf": [t[2].extras.used_hf for t in trained],
         "surrogate_X": [x for x, _ in data][one], "surrogate_Y": [y for _, y in data][one],  # Y is the log-likelihood for `riccius_loglike`
@@ -168,7 +188,7 @@ def run_one(case: str, seed: int, method: str, posterior: Any, n_test: int, n_jo
         "hf_training": hf_training, "hf_sampling": hf_sampling, "hf_total": hf_training + hf_sampling,
         "too_many_points": gave_up, "points_per_surrogate": [len(x) for x, _ in data],
         "tau": study_common.TAU,
-        "threshold_over_sigma": None if method.startswith("lhs") or method == "riccius_loglike" else hf_threshold(problem) / problem.sigma_obs,
+        "threshold_over_sigma": None if method in PRETRAINED or method == "riccius_loglike" else hf_threshold(problem) / problem.sigma_obs,
         **training, "subchain": [s.subsampling_rate for s in states] or [1] * len(chains),
         "ess_min": float(min((run["ess_bulk"] or {"none": 0.0}).values())),
         "acceptance": [float(np.mean(np.any(np.diff(c.samples, axis=0) != 0, axis=1))) for c in run["chains"]],
@@ -195,7 +215,7 @@ def main() -> None:
     if missing := [s for s in args.seeds if s not in posteriors]:
         raise SystemExit(f"No HF-only posterior for problems {missing}: run reference_study.py first.")
     rows = load_rows(args.case, study)
-    if any(r.get("tau", 0.5) != study_common.TAU for r in rows):  # tau sets the POD modes too, so also for `lhs_N`
+    if any(r.get("tau", 0.5) != study_common.TAU for r in rows):  # tau sets the POD modes too, so also for the pretrained surrogates
         raise SystemExit(f"`{study}` has runs with another tau than {study_common.TAU:g}: move them away first.")
     done = {(r["seed"], r["method"]) for r in rows}
     for seed in args.seeds:

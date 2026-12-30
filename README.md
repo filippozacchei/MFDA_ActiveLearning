@@ -97,7 +97,7 @@ python examples/toy_problem/run_forward_toy.py
 | 0 | check: builds the meshes, compiles the solver and times one HF solve per problem |
 | 1 | HF-only reference, needed by parts 2 and 3 |
 | 2 | training study: surrogate error against the number of HF solves |
-| 3 | sampling study: HF solves until the chains have converged, for this method and the same online surrogate without the delayed-acceptance correction (`riccius`, after the idea of Riccius et al.), both with one surrogate per chain, for the algorithm of Riccius et al. with a GP on the log-likelihood (`riccius_loglike`), and for Latin hypercube training. Each run also saves its chains, HF calls, training points and surrogate predictions in `results/sampling/seed_N_<method>.joblib` |
+| 3 | sampling study: HF solves until the chains have converged, for this method and the same online surrogate without the delayed-acceptance correction (`riccius`, after the idea of Riccius et al.), both with one surrogate per chain, for the algorithm of Riccius et al. with a GP on the log-likelihood (`riccius_loglike`), and for surrogates trained beforehand on 50 to 1,500 points, from a Latin hypercube (`lhs_N`) or from active learning over the prior (`active_N`). Each run also saves its chains, HF calls, training points and surrogate predictions in `results/sampling/seed_N_<method>.joblib` |
 | 4 | figures and table; `plot_studies.py --posterior-seeds 2 13` chooses the problems whose posteriors are drawn |
 
 ```bash

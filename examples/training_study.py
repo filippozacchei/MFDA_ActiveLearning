@@ -28,15 +28,12 @@ from __future__ import annotations
 import contextlib
 import gc
 import os
-import subprocess
 import time
 from typing import Any
 
 import numpy as np
 from study_common import (
     MAX_SUBCHAIN,
-    POD_REFIT_EVERY,
-    SEED_STRIDE,
     TAU,
     add_row,
     fit,
@@ -46,23 +43,17 @@ from study_common import (
     load_case,
     load_rows,
     loglike_error,
+    points_active,
     solve_all,
     study_parser,
     train_ours,
 )
 
 from gp_active_mcmc.inference.coarse_output import CoarseOutput
-from gp_active_mcmc.utils.rng import set_seed
-from gp_active_mcmc.verification.design import active_learning_offline_design
-from gp_active_mcmc.verification.methods import _SEED_OFFSETS
 from gp_active_mcmc.verification.rounds import _run_chunk
 
 METHODS = ("ours", "lhs", "active")
 SIZES = (25, 35, 50, 75, 100, 150, 200, 300, 400, 600, 1000)
-
-
-def memory_gb() -> float:
-    return int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(os.getpid())])) / 1024**2
 
 
 def proposed_points(state: Any, steps: int) -> list[np.ndarray]:
@@ -89,23 +80,6 @@ def points_ours(m: Any, problem: Any, seed: int, n: int, n_jobs: int) -> dict[st
         missing = n - len(trained)
         proposed = proposed_points(state, MAX_SUBCHAIN * (2 + missing)) if missing > 0 else []
     return {"X": np.array([*trained, *proposed][:n]).tolist(), "n_trained": len(trained), "n_init": len(X)}
-
-
-def points_active(m: Any, problem: Any, seed: int, n: int, max_memory_gb: float) -> dict[str, Any]:
-    _, X, Y = initial_design(m, problem, seed)
-
-    def guard(surrogate: Any) -> None:
-        gc.collect()  # GPy models hold reference cycles, so replaced ones linger otherwise
-        if (used := memory_gb()) > max_memory_gb:
-            raise MemoryError(f"{used:.1f} GB at {surrogate.gp.n_train} points; raise --max-memory-gb if there is room.")
-
-    trained = active_learning_offline_design(
-        problem, X, Y, gamma_threshold=0.0, kernel=m.KERNEL, tau=TAU, weight_by_prior=True, callback=guard,
-        rng=set_seed(seed * SEED_STRIDE + _SEED_OFFSETS["training_cost_offline"]), pod_refit_every=POD_REFIT_EVERY,
-        max_total_budget=n, stop_at_limit=False,
-    )
-    assert trained.X_history is not None
-    return {"X": trained.X_history.tolist(), "n_init": len(X)}
 
 
 def choose_points(case: str, seed: int, method: str, n: int, n_jobs: int, max_memory_gb: float) -> dict[str, Any]:

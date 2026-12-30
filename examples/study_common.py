@@ -7,8 +7,11 @@ RMSE must stay below tau * sigma / sqrt(m), and the discarded POD modes may use 
 from __future__ import annotations
 
 import argparse
+import gc
 import importlib
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -147,6 +150,29 @@ def fit(problem: Any, kernel: Any, X: np.ndarray, Y: np.ndarray, *, tau: float =
 
 def initial_design(m: Any, problem: Any, seed: int) -> tuple[PODGPSurrogate, np.ndarray, np.ndarray]:
     return build_initial_surrogate(problem, set_seed(1_000 + seed), n_init=N_INIT, kernel=m.KERNEL, tau=TAU)
+
+
+def memory_gb() -> float:
+    return int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(os.getpid())])) / 1024**2
+
+
+def points_active(m: Any, problem: Any, seed: int, n: int, max_memory_gb: float) -> dict[str, Any]:
+    """Active learning over the prior, without data: from the same initial solves as `ours`, the next point is
+    always the one with the largest surrogate variance times prior density. Fewer points are the first of these."""
+    _, X, Y = initial_design(m, problem, seed)
+
+    def guard(surrogate: Any) -> None:
+        gc.collect()  # GPy models hold reference cycles, so replaced ones linger otherwise
+        if (used := memory_gb()) > max_memory_gb:
+            raise MemoryError(f"{used:.1f} GB at {surrogate.gp.n_train} points; raise --max-memory-gb if there is room.")
+
+    trained = active_learning_offline_design(
+        problem, X, Y, gamma_threshold=0.0, kernel=m.KERNEL, tau=TAU, weight_by_prior=True, callback=guard,
+        rng=set_seed(seed * SEED_STRIDE + methods._SEED_OFFSETS["training_cost_offline"]), pod_refit_every=POD_REFIT_EVERY,
+        max_total_budget=n, stop_at_limit=False,
+    )
+    assert trained.X_history is not None
+    return {"X": trained.X_history.tolist(), "n_init": len(X)}
 
 
 def chain_starts(problem: Any, seed: int) -> np.ndarray:
